@@ -1689,8 +1689,34 @@ describe("live_trade_decisions repository helpers", () => {
                 0,
                 'No durable edge before the meeting.',
                 NULL,
-                '{"market":{"yesPrice":0.41},"decision":{"cost_usd":0.02}}',
+                '{"market":{"yesPrice":0.41},"decision":{"cost_usd":0.02},"fair_yes_probability":0.46,"market_yes_prior":0.42,"market_prior_segment":"short","net_edge":0.0123,"effective_min_net_edge":0.02,"disagreement_edge_padding":0.003}',
                 'Guardrail blocked the order.'
+              ),
+              (
+                '2026-04-20T04:00:00Z',
+                'run-003',
+                'execution',
+                'live_trade',
+                'blocked',
+                'RAIN-MAY',
+                'RAIN-MAY-YES',
+                'Rain in NYC',
+                'weather',
+                'openai',
+                'gpt-5.1-mini',
+                'BUY',
+                'YES',
+                0.76,
+                0.05,
+                0.48,
+                8,
+                20,
+                1,
+                0,
+                'EV gate blocked the trade: net edge below threshold.',
+                'Weather prior was not enough after fees.',
+                '{"market":{"yesPrice":0.47},"gate_snapshot":{"fair_yes_probability":0.62,"meta_adjusted_fair_yes_probability":0.6,"market_yes_midpoint":0.47,"market_yes_prior":0.49,"market_prior_segment":"intraday","shrunk_yes_probability":0.57,"blended_yes_probability":0.52,"win_probability":0.52,"net_edge":0.018,"gross_edge":0.04,"fees_per_contract":0.012,"expects_maker_entry":true,"spread_cents":3,"top_depth_contracts":25,"disagreement":0.14,"disagreement_edge_padding":0.01,"min_net_edge_multiplier":1.5,"effective_min_net_edge":0.03,"weather_model":{"weather_model_yes_probability":0.68,"pool_weight":0.57},"sports_model":{"sportsbook_yes_probability":0.51},"cross_market_model":{"polymarket_yes_probability":0.55,"pool_weight":0.1}}}',
+                'ev_gate_blocked'
               );
           \`);
 
@@ -1713,6 +1739,109 @@ describe("live_trade_decisions repository helpers", () => {
     );
 
     expect(result).toEqual([
+      {
+        id: "3",
+        sequence: 3,
+        recordedAt: "2026-04-20T04:00:00Z",
+        runId: "run-003",
+        step: "execution",
+        marketId: "RAIN-MAY-YES",
+        eventTicker: "RAIN-MAY",
+        title: "Rain in NYC",
+        focusType: "weather",
+        strategy: "live_trade",
+        provider: "openai",
+        model: "gpt-5.1-mini",
+        source: "openai",
+        status: "blocked",
+        decision: "BUY",
+        side: "YES",
+        confidence: 0.76,
+        holdMinutes: 20,
+        paperTrade: true,
+        liveTrade: false,
+        summary: "EV gate blocked the trade: net edge below threshold.",
+        rationale: "Weather prior was not enough after fees.",
+        error: "ev_gate_blocked",
+        payload: {
+          market: {
+            yesPrice: 0.47
+          },
+          gate_snapshot: {
+            fair_yes_probability: 0.62,
+            meta_adjusted_fair_yes_probability: 0.6,
+            market_yes_midpoint: 0.47,
+            market_yes_prior: 0.49,
+            market_prior_segment: "intraday",
+            shrunk_yes_probability: 0.57,
+            blended_yes_probability: 0.52,
+            win_probability: 0.52,
+            net_edge: 0.018,
+            gross_edge: 0.04,
+            fees_per_contract: 0.012,
+            expects_maker_entry: true,
+            spread_cents: 3,
+            top_depth_contracts: 25,
+            disagreement: 0.14,
+            disagreement_edge_padding: 0.01,
+            min_net_edge_multiplier: 1.5,
+            effective_min_net_edge: 0.03,
+            weather_model: {
+              weather_model_yes_probability: 0.68,
+              pool_weight: 0.57
+            },
+            sports_model: {
+              sportsbook_yes_probability: 0.51
+            },
+            cross_market_model: {
+              polymarket_yes_probability: 0.55,
+              pool_weight: 0.1
+            }
+          }
+        },
+        metrics: {
+          limitPrice: 0.48,
+          yesPrice: 0.47,
+          noPrice: null,
+          edge: 0.05,
+          quantity: 8,
+          contractsCost: null,
+          costUsd: null
+        },
+        gateSnapshot: {
+          fairYesProbability: 0.62,
+          metaAdjustedFairYesProbability: 0.6,
+          marketYesMidpoint: 0.47,
+          marketYesPrior: 0.49,
+          marketPriorSegment: "intraday",
+          shrunkYesProbability: 0.57,
+          blendedYesProbability: 0.52,
+          winProbability: 0.52,
+          netEdge: 0.018,
+          grossEdge: 0.04,
+          feesPerContract: 0.012,
+          expectsMakerEntry: true,
+          spreadCents: 3,
+          topDepthContracts: 25,
+          disagreement: 0.14,
+          disagreementEdgePadding: 0.01,
+          minNetEdgeMultiplier: 1.5,
+          effectiveMinNetEdge: 0.03,
+          weatherModel: {
+            weather_model_yes_probability: 0.68,
+            pool_weight: 0.57
+          },
+          sportsModel: {
+            sportsbook_yes_probability: 0.51
+          },
+          crossMarketModel: {
+            polymarket_yes_probability: 0.55,
+            pool_weight: 0.1
+          }
+        },
+        feedback: null,
+        runtimeMode: null
+      },
       {
         id: "2",
         sequence: 2,
@@ -1743,7 +1872,13 @@ describe("live_trade_decisions repository helpers", () => {
           },
           decision: {
             cost_usd: 0.02
-          }
+          },
+          fair_yes_probability: 0.46,
+          market_yes_prior: 0.42,
+          market_prior_segment: "short",
+          net_edge: 0.0123,
+          effective_min_net_edge: 0.02,
+          disagreement_edge_padding: 0.003
         },
         metrics: {
           limitPrice: 0.44,
@@ -1753,6 +1888,29 @@ describe("live_trade_decisions repository helpers", () => {
           quantity: 4,
           contractsCost: null,
           costUsd: 0.02
+        },
+        gateSnapshot: {
+          fairYesProbability: 0.46,
+          metaAdjustedFairYesProbability: null,
+          marketYesMidpoint: null,
+          marketYesPrior: 0.42,
+          marketPriorSegment: "short",
+          shrunkYesProbability: null,
+          blendedYesProbability: null,
+          winProbability: null,
+          netEdge: 0.0123,
+          grossEdge: null,
+          feesPerContract: null,
+          expectsMakerEntry: null,
+          spreadCents: null,
+          topDepthContracts: null,
+          disagreement: null,
+          disagreementEdgePadding: 0.003,
+          minNetEdgeMultiplier: null,
+          effectiveMinNetEdge: 0.02,
+          weatherModel: null,
+          sportsModel: null,
+          crossMarketModel: null
         },
         feedback: null,
         runtimeMode: null
@@ -1795,6 +1953,7 @@ describe("live_trade_decisions repository helpers", () => {
           contractsCost: null,
           costUsd: null
         },
+        gateSnapshot: null,
         feedback: null,
         runtimeMode: null
       }

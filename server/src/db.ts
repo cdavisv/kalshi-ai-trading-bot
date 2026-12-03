@@ -41,6 +41,29 @@ export function getDb(): DatabaseSync {
         UNIQUE(market_id, event_ticker)
       );
     `);
+
+    // UNIQUE(market_id, event_ticker) does not dedupe rows with a NULL key, so
+    // older builds accumulated one duplicate per refresh. Keep the newest row
+    // per NULL-normalized key. Best-effort: never block startup on a busy DB.
+    try {
+      database.exec(`
+        DELETE FROM market_context_links
+        WHERE id NOT IN (
+          SELECT id FROM (
+            SELECT
+              id,
+              ROW_NUMBER() OVER (
+                PARTITION BY COALESCE(market_id, ''), COALESCE(event_ticker, '')
+                ORDER BY updated_at DESC, id DESC
+              ) AS row_rank
+            FROM market_context_links
+          )
+          WHERE row_rank = 1
+        );
+      `);
+    } catch {
+      // A locked database just defers the cleanup to the next start.
+    }
   }
 
   return database;

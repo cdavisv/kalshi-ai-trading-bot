@@ -32,6 +32,7 @@ from src.utils.database import DatabaseManager, Market, Position
 from src.config.settings import settings
 from src.utils.kalshi_normalization import (
     get_balance_dollars,
+    get_best_ask_price,
     get_mid_price,
     get_portfolio_value_dollars,
     get_position_exposure_dollars,
@@ -214,7 +215,12 @@ class UnifiedAdvancedTradingSystem:
         self.arbitrage_capital = self.total_capital * self.config.arbitrage_allocation
 
         # Initialize strategy modules with actual capital
-        self.market_maker = AdvancedMarketMaker(self.db_manager, self.kalshi_client, self.xai_client)
+        self.market_maker = AdvancedMarketMaker(
+            self.db_manager,
+            self.kalshi_client,
+            self.xai_client,
+            capital=self.market_making_capital,
+        )
         self.portfolio_optimizer = AdvancedPortfolioOptimizer(self.db_manager, self.kalshi_client, self.xai_client)
 
         self.logger.info(
@@ -647,8 +653,11 @@ class UnifiedAdvancedTradingSystem:
                     market_info = market_data.get('market', {})
                     
                     # Get price for the intended side (already determined above)
-                    price = get_mid_price(market_info, intended_side)
-                    if price <= 0:
+                    # Use the held side's executable ask as the entry limit: a
+                    # mid-price limit can never fill against a book with any
+                    # spread, which left unfilled (phantom) position rows.
+                    price = get_best_ask_price(market_info, intended_side)
+                    if price <= 0 or price >= 1:
                         self.logger.warning(f"Could not derive a valid price for {market_id} {intended_side}")
                         results['failed_executions'] += 1
                         continue
@@ -741,6 +750,9 @@ class UnifiedAdvancedTradingSystem:
                     else:
                         results['failed_executions'] += 1
                         self.logger.error(f"Failed to execute position for {market_id}")
+                        # Never leave an unfilled row open: it would later be
+                        # "closed" with fictitious P&L.
+                        await self.db_manager.update_position_status(position_id, "voided")
                 
                 except Exception as e:
                     self.logger.error(f"Error executing allocation for {market_id}: {e}")

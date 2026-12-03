@@ -3,7 +3,7 @@
 import { FormEvent, useEffect, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import { Badge } from "../../components/ui";
-import { updateQuickFlipConfig } from "../../lib/api";
+import { DashboardApiError, updateQuickFlipConfig } from "../../lib/api";
 import type {
   QuickFlipConfigUpdatePayload,
   QuickFlipConfigVisibility
@@ -356,6 +356,24 @@ function buildNumericState(config: QuickFlipConfigVisibility): NumericState {
   };
 }
 
+export const LIVE_QUICK_FLIP_CONFIRM_MESSAGE =
+  "Enable LIVE quick flip? After the next bot restart this strategy can place real-money orders. Continue?";
+
+export function describeQuickFlipSaveError(error: unknown): string {
+  if (error instanceof DashboardApiError && error.body) {
+    try {
+      const parsed = JSON.parse(error.body) as { message?: unknown };
+      if (typeof parsed.message === "string" && parsed.message) {
+        return parsed.message;
+      }
+    } catch {
+      // Fall through to the generic message.
+    }
+  }
+
+  return error instanceof Error ? error.message : "Failed to save config";
+}
+
 function parseNumberField(value: string, label: string): number {
   const parsed = Number(value);
   if (!Number.isFinite(parsed)) {
@@ -378,6 +396,7 @@ export function QuickFlipConfigEditor({
   );
   const [isSaving, setIsSaving] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
+  const [liveConfirmed, setLiveConfirmed] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isPending, startTransition] = useTransition();
@@ -397,6 +416,12 @@ export function QuickFlipConfigEditor({
   const handleBooleanChange = (key: QuickFlipBooleanField, value: boolean) => {
     if (!isEditing) {
       return;
+    }
+    if (key === "liveEnabled") {
+      if (value && !window.confirm(LIVE_QUICK_FLIP_CONFIRM_MESSAGE)) {
+        return;
+      }
+      setLiveConfirmed(value);
     }
     setBooleanValues((current) => ({
       ...current,
@@ -426,6 +451,7 @@ export function QuickFlipConfigEditor({
       const payload: QuickFlipConfigUpdatePayload = {
         enabled: booleanValues.enabled,
         liveEnabled: booleanValues.liveEnabled,
+        ...(booleanValues.liveEnabled && liveConfirmed ? { confirmLive: true } : {}),
         disableAi: booleanValues.disableAi,
         allocation: parseNumberField(numberValues.allocation, "Allocation"),
         maxMarketChecks: parseNumberField(numberValues.maxMarketChecks, "Max market checks"),
@@ -508,12 +534,13 @@ export function QuickFlipConfigEditor({
 
       applyFromPayload(result.config);
       setIsEditing(false);
+      setLiveConfirmed(false);
       setMessage(result.message);
       startTransition(() => {
         router.refresh();
       });
     } catch (caughtError) {
-      setError(caughtError instanceof Error ? caughtError.message : "Failed to save config");
+      setError(describeQuickFlipSaveError(caughtError));
     } finally {
       setIsSaving(false);
     }
@@ -525,13 +552,15 @@ export function QuickFlipConfigEditor({
     setError(null);
     setMessage(null);
     setIsEditing(false);
+    setLiveConfirmed(false);
   };
 
   return (
     <form className="space-y-5" onSubmit={save}>
       <p className="text-sm text-slate-500">
         Review QUICK_FLIP_* values here. Use edit mode to change settings; saves are persisted to{" "}
-        <code>.env</code> and applied to runtime visibility immediately.
+        <code>.env</code> and take effect the next time the trading bot restarts (the bot reads{" "}
+        <code>.env</code> only at startup).
       </p>
 
       <div className="grid gap-3 md:grid-cols-3">

@@ -808,6 +808,31 @@ async def _execute_tool(
                     ),
                 },
             )
+        if request.live:
+            from src.utils.live_enable_preflight import (
+                LiveEnablePreflightError,
+                ensure_live_enable_preflight_passes,
+            )
+
+            try:
+                await ensure_live_enable_preflight_passes(
+                    db_manager=db,
+                    live_order_requested=True,
+                    refresh_calibration=False,
+                )
+            except LiveEnablePreflightError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={
+                        "error": "live_enable_preflight_failed",
+                        "message": (
+                            "Live operator orders are blocked until "
+                            "weather-scan-readiness and rollout-readiness pass."
+                        ),
+                        "blocking_reasons": exc.report.blocking_reasons,
+                        "warning_reasons": exc.report.warning_reasons,
+                    },
+                ) from exc
         position = Position(
             market_id=request.ticker,
             side=request.side.upper(),
@@ -828,12 +853,23 @@ async def _execute_tool(
                     "message": "An equivalent position already exists.",
                 },
             )
-        executed = await execute_position(
-            position,
-            live_mode=request.live,
-            db_manager=db,
-            kalshi_client=client,
-        )
+        # The row is inserted as "open" before execution; if the entry does
+        # not fill it must be voided, or it lingers as a phantom open position
+        # that the tracker and position limits keep acting on.
+        try:
+            executed = await execute_position(
+                position,
+                live_mode=request.live,
+                db_manager=db,
+                kalshi_client=client,
+            )
+        except Exception:
+            # entry_order_id is stamped once a fill exists; keep those rows.
+            if not position.entry_order_id:
+                await db.update_position_status(position.id, "voided")
+            raise
+        if not executed:
+            await db.update_position_status(position.id, "voided")
         return {
             "executed": bool(executed),
             "mode": "live" if request.live else "paper",

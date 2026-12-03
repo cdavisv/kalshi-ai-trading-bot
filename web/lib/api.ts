@@ -141,9 +141,30 @@ function normalizeRevalidateSeconds(path: string): number {
   return Number.isFinite(resolved) ? Math.max(0, resolved) : DEFAULT_REVALIDATE_SECONDS;
 }
 
+// Paths that back mutation UIs: router.refresh() after a save/reset must see
+// the post-mutation payload, so these never go through the Next data cache.
+const NO_STORE_PATH_PREFIXES = [
+  "/api/quick-flip",
+  "/api/stocks",
+  "/api/follow",
+  "/api/portfolio",
+  "/api/live-trade/decisions"
+];
+
+function isNoStorePath(path: string): boolean {
+  const normalizedPath = path.replace(/\/+/g, "/");
+  return NO_STORE_PATH_PREFIXES.some((prefix) => normalizedPath.startsWith(prefix));
+}
+
 function requestDefaultsForGet(path: string): RequestInit & {
   next?: { revalidate?: number };
 } {
+  // The Next data cache only exists on the server. In the browser,
+  // "force-cache" pins the HTTP cache entry forever and freezes polling.
+  if (typeof window !== "undefined" || isNoStorePath(path)) {
+    return { cache: "no-store" };
+  }
+
   const revalidate = normalizeRevalidateSeconds(path);
   return {
     cache: "force-cache",
@@ -161,7 +182,7 @@ async function requestApi<T>(path: string, init?: RequestApiOptions): Promise<T>
     method
   };
 
-  if (isGet) {
+  if (isGet && requestInit.cache !== "no-store") {
     if (init?.next?.revalidate !== undefined) {
       requestInit.next = {
         ...(requestInit.next ?? {}),

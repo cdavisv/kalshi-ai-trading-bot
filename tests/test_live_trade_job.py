@@ -433,6 +433,10 @@ async def test_live_trade_loop_makes_equivalent_execution_decision_in_paper_and_
 
 @pytest.mark.asyncio
 async def test_live_trade_loop_keeps_final_intent_route_parity_for_quick_flip(monkeypatch):
+    # Route-parity test, not a fee-gate test: the fixture's below-ask limit only
+    # cleared the EV gate while it was (wrongly) costed at maker fees. Entries
+    # are costed at taker fees now, so drop the base edge floor for this probe.
+    monkeypatch.setattr(settings.trading, "live_trade_min_net_edge", 0.0, raising=False)
     db_manager_paper = await _build_test_db_manager("live_trade_loop_route_parity_quickflip_paper")
     paper = await _run_live_trade_loop_once_for_mode_with_route_probe(
         db_manager=db_manager_paper,
@@ -1182,6 +1186,9 @@ async def test_live_trade_loop_executes_safe_generic_path_when_live_mode_enabled
     monkeypatch.setattr(settings.trading, "live_trading_enabled", True, raising=False)
     monkeypatch.setattr(settings.trading, "daily_ai_budget", 10.0, raising=False)
     monkeypatch.setattr(settings.trading, "max_position_size_pct", 3.0, raising=False)
+    # Routing test: the fixture's below-ask limit only cleared the EV gate at
+    # (wrong) maker fees; the gate costs entries at taker fees now.
+    monkeypatch.setattr(settings.trading, "live_trade_min_net_edge", 0.0, raising=False)
 
     db_manager = await _build_test_db_manager("live_trade_loop_live_execute")
 
@@ -1459,8 +1466,8 @@ async def test_live_trade_loop_shadow_mode_records_real_shadow_telemetry(monkeyp
     }
     kalshi_client.get_orderbook.return_value = {
         "orderbook": {
-            "yes": [[0.42, 30], [0.43, 6], [0.44, 20]],
-            "no": [[0.58, 30]],
+            "no": [[0.58, 30], [0.57, 6], [0.56, 20]],
+            "yes": [[0.40, 30]],
         }
     }
 
@@ -1525,6 +1532,19 @@ async def test_live_trade_loop_shadow_mode_records_real_shadow_telemetry(monkeyp
     assert shadow_order.position_id == positions[0].id
     assert shadow_order.quantity == pytest.approx(9.0)
     assert shadow_order.filled_price == pytest.approx(positions[0].entry_price)
+    assert shadow_order.rollout_cohort
+    shadow_payload = json.loads(shadow_order.payload_json or "{}")
+    assert shadow_payload["rollout_cohort"]["id"] == shadow_order.rollout_cohort
+    assert (
+        shadow_payload["gate_snapshot"]["rollout_cohort"]["id"]
+        == shadow_order.rollout_cohort
+    )
+    assert set(shadow_payload["rollout_cohort"]["flags"]) == {
+        "DECIDE_USE_CANONICAL_GATE",
+        "CROSS_MARKET_POOL_ENABLED",
+        "MAX_PORTFOLIO_USAGE_PCT",
+        "MAX_EVENT_CONCENTRATION_PCT",
+    }
 
     divergence_summary = await db_manager.summarize_shadow_order_divergence(
         market_id="KXSHADOW-EVT-M1"

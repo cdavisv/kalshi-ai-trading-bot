@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Optional, List, Dict, Tuple
 
 from src.utils.logging_setup import TradingLoggerMixin
+from src.utils.rollout_cohort import extract_rollout_cohort
 
 
 LLM_USAGE_RECENT_WINDOW_DAYS = 7
@@ -228,6 +229,8 @@ class SimulatedOrder:
     expected_profit: Optional[float] = None
     target_price: Optional[float] = None
     position_id: Optional[int] = None
+    rollout_cohort: Optional[str] = None
+    payload_json: Optional[str] = None
     id: Optional[int] = None
 
 @dataclass
@@ -790,9 +793,24 @@ class DatabaseManager(TradingLoggerMixin):
                     filled_price REAL,
                     expected_profit REAL,
                     target_price REAL,
-                    position_id INTEGER
+                    position_id INTEGER,
+                    rollout_cohort TEXT,
+                    payload_json TEXT
                 )
             """)
+            cursor = await db.execute("PRAGMA table_info(shadow_orders)")
+            shadow_columns = {col[1] for col in await cursor.fetchall()}
+            for column_name, column_type in {
+                "rollout_cohort": "TEXT",
+                "payload_json": "TEXT",
+            }.items():
+                if column_name not in shadow_columns:
+                    await db.execute(
+                        f"ALTER TABLE shadow_orders ADD COLUMN {column_name} {column_type}"
+                    )
+                    self.logger.info(
+                        f"Added {column_name} column to shadow_orders table"
+                    )
             await db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_shadow_orders_strategy_status "
                 "ON shadow_orders(strategy, status)"
@@ -800,6 +818,10 @@ class DatabaseManager(TradingLoggerMixin):
             await db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_shadow_orders_market "
                 "ON shadow_orders(market_id)"
+            )
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_shadow_orders_rollout_cohort "
+                "ON shadow_orders(rollout_cohort, placed_at DESC)"
             )
             await self._migrate_shadow_orders_resting_uniqueness(db)
             await db.execute(
@@ -1243,6 +1265,13 @@ class DatabaseManager(TradingLoggerMixin):
             order.filled_at.isoformat() if isinstance(order.filled_at, datetime) else None
         )
         order_dict["live"] = int(bool(order_dict.get("live", False)))
+        payload_json = order_dict.get("payload_json")
+        if isinstance(payload_json, (dict, list)):
+            order_dict["payload_json"] = json.dumps(payload_json, default=str)
+        if not order_dict.get("rollout_cohort") and order_dict.get("payload_json"):
+            cohort = extract_rollout_cohort(order_dict.get("payload_json"))
+            if cohort is not None:
+                order_dict["rollout_cohort"] = cohort.get("id")
         return order_dict
 
     def _hydrate_order_record(
@@ -1601,9 +1630,24 @@ class DatabaseManager(TradingLoggerMixin):
                 filled_price REAL,
                 expected_profit REAL,
                 target_price REAL,
-                position_id INTEGER
+                position_id INTEGER,
+                rollout_cohort TEXT,
+                payload_json TEXT
             )
         """)
+        cursor = await db.execute("PRAGMA table_info(shadow_orders)")
+        shadow_columns = {col[1] for col in await cursor.fetchall()}
+        for column_name, column_type in {
+            "rollout_cohort": "TEXT",
+            "payload_json": "TEXT",
+        }.items():
+            if column_name not in shadow_columns:
+                await db.execute(
+                    f"ALTER TABLE shadow_orders ADD COLUMN {column_name} {column_type}"
+                )
+                self.logger.info(
+                    f"Added {column_name} column to shadow_orders table"
+                )
 
         # Replay harness (W3): point-in-time snapshots of order book + last trade.
         # Additive only - nothing else in the app reads from this table.
@@ -1760,6 +1804,10 @@ class DatabaseManager(TradingLoggerMixin):
         await db.execute(
             "CREATE INDEX IF NOT EXISTS idx_shadow_orders_market "
             "ON shadow_orders(market_id)"
+        )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_shadow_orders_rollout_cohort "
+            "ON shadow_orders(rollout_cohort, placed_at DESC)"
         )
         await db.execute(
             "CREATE INDEX IF NOT EXISTS idx_market_outcomes_status "
@@ -2654,11 +2702,11 @@ class DatabaseManager(TradingLoggerMixin):
                 INSERT INTO shadow_orders (
                     strategy, market_id, side, action, price, quantity, status, live,
                     order_id, placed_at, filled_at, filled_price, expected_profit,
-                    target_price, position_id
+                    target_price, position_id, rollout_cohort, payload_json
                 ) VALUES (
                     :strategy, :market_id, :side, :action, :price, :quantity, :status, :live,
                     :order_id, :placed_at, :filled_at, :filled_price, :expected_profit,
-                    :target_price, :position_id
+                    :target_price, :position_id, :rollout_cohort, :payload_json
                 )
                 """,
                 order_dict,
@@ -4236,6 +4284,16 @@ class DatabaseManager(TradingLoggerMixin):
                 brier = (predicted - outcome) ** 2
                 realized_ev = float(pnl or 0.0)
                 normalized_market_type = _normalize_calibration_market_type(market_type)
+                calibration_payload = {
+                    "side": side,
+                    "entry_price": entry_price,
+                    "predicted_source": predicted_source,
+                    "live_decision_confidence": live_decision_confidence,
+                    "decision_confidence": decision_confidence,
+                }
+                rollout_cohort = extract_rollout_cohort(decision_payload_json)
+                if rollout_cohort is not None:
+                    calibration_payload["rollout_cohort"] = rollout_cohort
                 await db.execute(
                     """
                     INSERT INTO settlement_calibration (
@@ -4255,16 +4313,7 @@ class DatabaseManager(TradingLoggerMixin):
                         realized_ev,
                         float(pnl or 0.0),
                         exit_ts,
-                        json.dumps(
-                            {
-                                "side": side,
-                                "entry_price": entry_price,
-                                "predicted_source": predicted_source,
-                                "live_decision_confidence": live_decision_confidence,
-                                "decision_confidence": decision_confidence,
-                            },
-                            sort_keys=True,
-                        ),
+                        json.dumps(calibration_payload, sort_keys=True),
                     ),
                 )
                 inserted += 1
@@ -4503,15 +4552,30 @@ class DatabaseManager(TradingLoggerMixin):
         max-id row in each bucket), so serially-correlated snapshots of the
         same book don't swamp the fit. Rows with crossed/empty books or
         spreads wider than ``max_spread`` are excluded — their mids are not
-        meaningful prices.
+        meaningful prices. Snapshots taken at or after the market's close
+        time are dropped (they would leak the outcome into the training set).
         """
-        query = """
+        # Snapshot timestamps are written as naive LOCAL ``datetime.now()``
+        # (src/jobs/ingest.py). A bare strftime('%s', ts) reads a naive string
+        # as UTC, which shifted every snapshot's time-to-expiry by the local
+        # UTC offset and admitted post-close snapshots. The 'utc' modifier
+        # converts local -> UTC; a value that already carries an offset (or
+        # 'Z') is converted by SQLite itself and must not be shifted again.
+        snap_epoch_sql = (
+            "CAST(CASE "
+            "WHEN s.timestamp LIKE '%Z' "
+            "OR s.timestamp GLOB '*[+-][0-9][0-9]:[0-9][0-9]' "
+            "THEN strftime('%s', s.timestamp) "
+            "ELSE strftime('%s', s.timestamp, 'utc') "
+            "END AS INTEGER)"
+        )
+        query = f"""
             SELECT
                 s.ticker,
                 MAX(s.id) AS picked_id,
                 (s.yes_bid + s.yes_ask) / 2.0 AS yes_mid,
                 s.yes_ask - s.yes_bid AS spread,
-                CAST(strftime('%s', s.timestamp) AS INTEGER) AS snap_ts,
+                {snap_epoch_sql} AS snap_ts,
                 o.result AS result,
                 COALESCE(o.close_ts, m.expiration_ts) AS close_ts
             FROM market_snapshots s
@@ -4523,7 +4587,7 @@ class DatabaseManager(TradingLoggerMixin):
             WHERE s.yes_bid > 0
               AND s.yes_ask > 0
               AND s.yes_ask >= s.yes_bid
-            GROUP BY s.ticker, CAST(strftime('%s', s.timestamp) AS INTEGER) / ?
+            GROUP BY s.ticker, {snap_epoch_sql} / ?
         """
         samples: List[Tuple[str, float, float, float]] = []
         try:
@@ -4541,7 +4605,8 @@ class DatabaseManager(TradingLoggerMixin):
                 close = int(close_ts) if close_ts is not None else None
             except (TypeError, ValueError):
                 continue
-            if spread_f > max_spread or close is None or close <= snap:
+            # Drop snapshots at/after the close: no look-ahead into the label.
+            if spread_f > max_spread or close is None or snap >= close:
                 continue
             hours_to_expiry = (close - snap) / 3600.0
             outcome = 1.0 if str(result).lower() == "yes" else 0.0

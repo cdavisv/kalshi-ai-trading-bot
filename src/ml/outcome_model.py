@@ -430,29 +430,46 @@ async def get_outcome_model(
 ) -> Optional[OutcomeMetaModel]:
     """
     Cached accessor for the decision loop: train from the database when the
-    cache is stale, fall back to persisted weights, return None when no
-    usable model exists. Never raises.
+    cache is stale, return None when no usable model exists. Never raises.
+
+    The persisted weights are a fallback ONLY for when training could not
+    run at all (the row fetch raised, or there were no rows). When a retrain
+    ran and ``fit()`` returned False — too few usable samples, or the
+    "CV Brier must beat the baseline" honesty guard failed — the model has
+    been judged not good enough on current data, so the previous model must
+    not be resurrected from disk: return None and drop the stale file.
     """
     now = time.time()
     if not force_retrain and _MODEL_CACHE["expires_at"] > now:
         return _MODEL_CACHE["model"]
 
     model: Optional[OutcomeMetaModel] = None
+    training_ran = False
     try:
         getter = getattr(db_manager, "get_calibration_feature_rows", None)
         records = await getter(limit=2000) if callable(getter) else []
         rows = rows_from_calibration_records(records)
-        candidate = OutcomeMetaModel(max_blend_weight=max_blend_weight)
-        if candidate.fit(rows):
-            model = candidate
-            try:
-                candidate.save(model_path)
-            except OSError:
-                pass
+        if rows:
+            training_ran = True
+            candidate = OutcomeMetaModel(max_blend_weight=max_blend_weight)
+            if candidate.fit(rows):
+                model = candidate
+                try:
+                    candidate.save(model_path)
+                except OSError:
+                    pass
     except Exception:
         model = None
+        training_ran = False
 
-    if model is None:
+    if model is None and training_ran:
+        # Retrain ran and abstained: do not keep a stale model around.
+        try:
+            if os.path.exists(model_path):
+                os.remove(model_path)
+        except OSError:
+            pass
+    elif model is None:
         persisted = OutcomeMetaModel.load(model_path)
         if persisted is not None and persisted.is_trained:
             persisted.max_blend_weight = max_blend_weight

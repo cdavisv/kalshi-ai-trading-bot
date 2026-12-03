@@ -43,7 +43,9 @@ class StopLossCalculator:
     MIN_TAKE_PROFIT_PCT = 0.15   # 15% minimum take-profit
     MAX_TAKE_PROFIT_PCT = 0.30   # 30% maximum take-profit
     DEFAULT_TAKE_PROFIT_PCT = 0.20 # 20% default take-profit
-    
+
+    MIN_TICK = 0.01  # Kalshi minimum price increment / price floor
+
     @classmethod
     def calculate_stop_loss_levels(
         cls,
@@ -51,18 +53,23 @@ class StopLossCalculator:
         side: str,
         confidence: Optional[float] = None,
         market_volatility: Optional[float] = None,
-        time_to_expiry_days: Optional[float] = None
+        time_to_expiry_days: Optional[float] = None,
+        entry_bid: Optional[float] = None,
     ) -> Dict[str, float]:
         """
         Calculate stop-loss and take-profit levels following Grok4 recommendations.
-        
+
         Args:
             entry_price: Position entry price (0.01 to 0.99)
-            side: Position side ("YES" or "NO")  
+            side: Position side ("YES" or "NO")
             confidence: AI confidence level (0.0 to 1.0)
             market_volatility: Estimated market volatility
             time_to_expiry_days: Days until market expires
-            
+            entry_bid: Held side's best bid at entry, when known. Stops are
+                triggered on the bid, so the stop is kept at least one tick
+                below it — otherwise a spread wider than the stop distance
+                would stop the position out before the market moves.
+
         Returns:
             Dictionary with stop_loss_price, take_profit_price, max_hold_hours
         """
@@ -111,9 +118,13 @@ class StopLossCalculator:
         # Hold for maximum 50% of time to expiry, or 72 hours, whichever is less
         max_hold_hours = min(72, time_to_expiry_days * 24 * 0.5)
         max_hold_hours = max(6, max_hold_hours)  # Minimum 6 hours
-        
+
+        final_stop = cls.clamp_stop_below_entry(entry_price, round(stop_loss_price, 2))
+        if entry_bid is not None and 0 < float(entry_bid) < entry_price:
+            final_stop = cls.clamp_stop_below_entry(float(entry_bid), final_stop)
+
         return {
-            'stop_loss_price': round(stop_loss_price, 2),
+            'stop_loss_price': final_stop,
             'take_profit_price': round(take_profit_price, 2),
             'max_hold_hours': int(max_hold_hours),
             'stop_loss_pct': round(adjusted_stop_loss_pct * 100, 1),
@@ -140,8 +151,22 @@ class StopLossCalculator:
             Stop-loss price
         """
         stop_loss_price = entry_price * (1 - stop_loss_pct)
-        return max(0.01, min(0.99, round(stop_loss_price, 2)))
-    
+        return cls.clamp_stop_below_entry(
+            entry_price, max(0.01, min(0.99, round(stop_loss_price, 2)))
+        )
+
+    @classmethod
+    def clamp_stop_below_entry(cls, entry_price: float, stop_loss_price: float) -> float:
+        """
+        Keep a long position's stop at least one tick (1c) below its entry.
+
+        Cent rounding can otherwise land the stop ON the entry for cheap
+        contracts (entry 0.10 -> 0.095 -> 0.10), which stops the position out
+        with no adverse move. The stop never goes below the 1c price floor.
+        """
+        one_tick_below = math.floor((float(entry_price) - cls.MIN_TICK) * 100 + 1e-9) / 100
+        return round(max(cls.MIN_TICK, min(float(stop_loss_price), one_tick_below)), 2)
+
     @classmethod
     def is_stop_loss_triggered(
         cls,
@@ -163,8 +188,10 @@ class StopLossCalculator:
             True if stop-loss should be triggered
         """
         # Side-symmetric: current_price is in the held side's price space, so
-        # a loss is always the price dropping below the stop level.
-        return current_price <= stop_loss_price
+        # a loss is always the price dropping below the stop level. The price
+        # must also be strictly below entry: a stop sitting on the entry (1c
+        # contracts, legacy rows) must not fire with no adverse move.
+        return current_price <= stop_loss_price and current_price < entry_price
     
     @classmethod
     def calculate_pnl_at_stop_loss(

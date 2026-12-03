@@ -7,7 +7,7 @@ import {
 } from "../repositories/dashboardRepository.js";
 import type { AnalysisTargetType } from "../types.js";
 import { createRequestId } from "../utils/helpers.js";
-import { liveStreamHub } from "./liveStreamHub.js";
+import { liveStreamHub, mapAnalysisRequest } from "./liveStreamHub.js";
 
 interface BridgeResponse {
   event_ticker?: string;
@@ -121,7 +121,7 @@ async function processAnalysisRequest(
       error instanceof Error ? error.message : "Unknown analysis failure"
     );
   } finally {
-    liveStreamHub.publish("analysis", listAnalysisRequests(20));
+    liveStreamHub.publish("analysis", listAnalysisRequests(20).map(mapAnalysisRequest));
   }
 }
 
@@ -132,7 +132,7 @@ export function queueAnalysisRequest(
 ) {
   const requestId = createRequestId(targetType);
   const request = createAnalysisRequest(requestId, targetType, targetId, body || {});
-  liveStreamHub.publish("analysis", listAnalysisRequests(20));
+  liveStreamHub.publish("analysis", listAnalysisRequests(20).map(mapAnalysisRequest));
   void processAnalysisRequest(requestId, targetType, targetId, body);
   return request;
 }

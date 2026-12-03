@@ -730,8 +730,7 @@ class LiveTradeResearchService(TradingLoggerMixin):
                 query = market_title or event_title
                 if not query:
                     continue
-                best: Optional[Dict[str, Any]] = None
-                best_confidence = 0.0
+                scored_candidates: List[Tuple[float, Dict[str, Any]]] = []
                 for candidate in snapshot:
                     confidence = mapping_confidence(query, str(candidate.get("question", "")))
                     if market_title and market_title != event_title:
@@ -744,10 +743,17 @@ class LiveTradeResearchService(TradingLoggerMixin):
                                 str(candidate.get("question", "")),
                             ),
                         )
-                    if confidence > best_confidence:
-                        best_confidence = confidence
-                        best = candidate
-                if best is not None and best_confidence >= 0.35:
+                    if confidence >= 0.35:
+                        scored_candidates.append((confidence, candidate))
+                scored_candidates.sort(key=lambda item: item[0], reverse=True)
+                if scored_candidates:
+                    best_confidence, best = scored_candidates[0]
+                    runner_up = scored_candidates[1] if len(scored_candidates) > 1 else None
+                    ambiguous = bool(
+                        runner_up is not None
+                        and runner_up[0] >= 0.35
+                        and (best_confidence - runner_up[0]) <= 0.03
+                    )
                     matches.append(
                         {
                             "kalshi_ticker": market.get("ticker"),
@@ -760,12 +766,29 @@ class LiveTradeResearchService(TradingLoggerMixin):
                             # a staleness guard before pooling the price.
                             "polymarket_last_trade_at": best.get("last_trade_at"),
                             "mapping_confidence": round(best_confidence, 3),
+                            "ambiguous": ambiguous,
+                            "ambiguity_reason": (
+                                "top Polymarket mappings are too close"
+                                if ambiguous
+                                else None
+                            ),
+                            "ambiguous_candidates": [
+                                {
+                                    "polymarket_id": item.get("market_id"),
+                                    "polymarket_question": item.get("question"),
+                                    "mapping_confidence": round(score, 3),
+                                }
+                                for score, item in scored_candidates[:3]
+                            ]
+                            if ambiguous
+                            else [],
                         }
                     )
 
             if not matches:
                 return None
             return {
+                "category": "cross_market",
                 "source": "polymarket.gamma",
                 "match_count": len(matches),
                 "matches": matches,

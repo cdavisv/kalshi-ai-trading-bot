@@ -20,6 +20,7 @@ import pytest
 import random
 from types import SimpleNamespace
 
+from src.config.settings import settings
 from src.data.news_aggregator import NewsAggregator, NewsArticle
 from src.data.sports_adapter import SportsAdapter
 from src.jobs.decide import (
@@ -375,6 +376,8 @@ def _step_curve_samples(n_tickers=1600, per_ticker=8, seed=42):
 
 
 def test_isotonic_selected_on_step_curve_and_beats_identity():
+    # scikit-learn is optional at runtime (fit_isotonic fails closed to Platt).
+    pytest.importorskip("sklearn")
     fitted = {m.segment: m for m in fit_market_prior_models(_step_curve_samples())}
     g = fitted[GLOBAL_SEGMENT]
     assert g.model_form == "isotonic"
@@ -506,6 +509,107 @@ def test_cross_market_harvest_disabled_by_default():
     loop._harvest_cross_market_probabilities(payload)
     # Opt-in: nothing harvested unless cross_market_pool_enabled is set.
     assert loop._cross_market_entry("KXX-1") is None
+    diagnostic = loop._cross_market_diagnostic_entry("KXX-1")
+    assert diagnostic is not None
+    assert diagnostic["rejection_codes"] == ["pooling_disabled"]
+
+
+def test_cross_market_harvest_caches_eligible_match(monkeypatch):
+    monkeypatch.setattr(settings.trading, "cross_market_pool_enabled", True, raising=False)
+    monkeypatch.setattr(settings.trading, "cross_market_min_mapping_confidence", 0.65, raising=False)
+    monkeypatch.setattr(settings.trading, "cross_market_min_volume_usd", 2000.0, raising=False)
+    monkeypatch.setattr(settings.trading, "cross_market_max_age_seconds", 900.0, raising=False)
+    loop = _bare_loop()
+    payload = {
+        "cross_market_context": {
+            "source": "polymarket.gamma",
+            "matches": [
+                {
+                    "kalshi_ticker": "KXX-OK",
+                    "polymarket_id": "pm-ok",
+                    "polymarket_question": "Will the test event resolve yes?",
+                    "polymarket_yes_price": 0.62,
+                    "mapping_confidence": 0.91,
+                    "polymarket_volume_usd": 50000,
+                },
+            ],
+        }
+    }
+
+    loop._harvest_cross_market_probabilities(payload)
+
+    entry = loop._cross_market_entry("KXX-OK")
+    diagnostic = loop._cross_market_diagnostic_entry("KXX-OK")
+    assert entry is not None
+    assert entry["polymarket_yes_probability"] == pytest.approx(0.62)
+    assert diagnostic is not None
+    assert diagnostic["eligible"] is True
+    assert diagnostic["rejection_codes"] == []
+
+
+def test_cross_market_harvest_records_rejection_reasons(monkeypatch):
+    monkeypatch.setattr(settings.trading, "cross_market_pool_enabled", True, raising=False)
+    monkeypatch.setattr(settings.trading, "cross_market_min_mapping_confidence", 0.65, raising=False)
+    monkeypatch.setattr(settings.trading, "cross_market_min_volume_usd", 2000.0, raising=False)
+    monkeypatch.setattr(settings.trading, "cross_market_max_age_seconds", 60.0, raising=False)
+    old_trade = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+    loop = _bare_loop()
+    payload = {
+        "cross_market_context": {
+            "matches": [
+                {
+                    "kalshi_ticker": "KXX-LOWCONF",
+                    "polymarket_yes_price": 0.62,
+                    "mapping_confidence": 0.40,
+                    "polymarket_volume_usd": 50000,
+                },
+                {
+                    "kalshi_ticker": "KXX-LOWVOL",
+                    "polymarket_yes_price": 0.62,
+                    "mapping_confidence": 0.90,
+                    "polymarket_volume_usd": 100,
+                },
+                {
+                    "kalshi_ticker": "KXX-STALE",
+                    "polymarket_yes_price": 0.62,
+                    "mapping_confidence": 0.90,
+                    "polymarket_volume_usd": 50000,
+                    "polymarket_last_trade_at": old_trade,
+                },
+                {
+                    "kalshi_ticker": "KXX-AMB",
+                    "polymarket_id": "pm-amb-1",
+                    "polymarket_question": "First plausible match",
+                    "polymarket_yes_price": 0.62,
+                    "mapping_confidence": 0.90,
+                    "polymarket_volume_usd": 50000,
+                },
+                {
+                    "kalshi_ticker": "KXX-AMB",
+                    "polymarket_id": "pm-amb-2",
+                    "polymarket_question": "Second plausible match",
+                    "polymarket_yes_price": 0.61,
+                    "mapping_confidence": 0.88,
+                    "polymarket_volume_usd": 50000,
+                },
+            ]
+        }
+    }
+
+    loop._harvest_cross_market_probabilities(payload)
+
+    expected = {
+        "KXX-LOWCONF": "low_mapping_confidence",
+        "KXX-LOWVOL": "low_volume",
+        "KXX-STALE": "stale_last_trade",
+        "KXX-AMB": "ambiguous_match",
+    }
+    for ticker, code in expected.items():
+        assert loop._cross_market_entry(ticker) is None
+        diagnostic = loop._cross_market_diagnostic_entry(ticker)
+        assert diagnostic is not None
+        assert diagnostic["eligible"] is False
+        assert code in diagnostic["rejection_codes"]
 
 
 def test_polymarket_trade_age_parsing():

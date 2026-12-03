@@ -471,6 +471,7 @@ export interface AllDataResetPayload {
   generatedAt: string;
   runtime: RuntimeModeVisibility;
   message: string;
+  blockedReason?: string;
   cleared: {
     totalRowsDeleted: number;
     tables: AllDataResetTableCount[];
@@ -517,6 +518,7 @@ export interface QuickFlipConfigVisibility {
 export interface QuickFlipConfigUpdatePayload {
   enabled?: boolean;
   liveEnabled?: boolean;
+  confirmLive?: boolean;
   disableAi?: boolean;
   allocation?: number;
   minEntryPrice?: number;
@@ -603,6 +605,30 @@ export interface LiveTradeDecisionMetrics {
   costUsd: number | null;
 }
 
+export interface LiveTradeDecisionGateSnapshot {
+  fairYesProbability: number | null;
+  metaAdjustedFairYesProbability: number | null;
+  marketYesMidpoint: number | null;
+  marketYesPrior: number | null;
+  marketPriorSegment: string | null;
+  shrunkYesProbability: number | null;
+  blendedYesProbability: number | null;
+  winProbability: number | null;
+  netEdge: number | null;
+  grossEdge: number | null;
+  feesPerContract: number | null;
+  expectsMakerEntry: boolean | null;
+  spreadCents: number | null;
+  topDepthContracts: number | null;
+  disagreement: number | null;
+  disagreementEdgePadding: number | null;
+  minNetEdgeMultiplier: number | null;
+  effectiveMinNetEdge: number | null;
+  weatherModel: Record<string, unknown> | null;
+  sportsModel: Record<string, unknown> | null;
+  crossMarketModel: Record<string, unknown> | null;
+}
+
 export type LiveTradeDecisionFeedbackValue = "up" | "down";
 
 export interface LiveTradeDecisionFeedbackRecord {
@@ -643,6 +669,7 @@ export interface LiveTradeDecisionRecord {
   rationale: string | null;
   error: string | null;
   payload: Record<string, unknown> | null;
+  gateSnapshot: LiveTradeDecisionGateSnapshot | null;
   metrics: LiveTradeDecisionMetrics;
   feedback?: LiveTradeDecisionFeedbackRecord | null;
 }
@@ -843,6 +870,7 @@ export interface LiveTradePayload {
   liveBtc: CryptoSnapshot | null;
   runtime?: RuntimeModeVisibility | null;
   decisionFeed: LiveTradeDecisionFeedPayload;
+  bridgeError?: string | null;
   events: LiveTradeEventSnapshot[];
 }
 

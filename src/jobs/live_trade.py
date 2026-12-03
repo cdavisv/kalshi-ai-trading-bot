@@ -46,7 +46,43 @@ from src.utils.kalshi_normalization import (
     get_portfolio_value_dollars,
 )
 from src.utils.logging_setup import get_trading_logger
+from src.utils.rollout_cohort import (
+    attach_rollout_cohort_to_payload,
+    build_rollout_cohort_metadata,
+)
 from src.utils.source_health import record_research_payload_snapshots
+
+
+def _cross_market_rejection_reason(
+    code: str,
+    message: str,
+    *,
+    observed: Optional[Any] = None,
+    threshold: Optional[Any] = None,
+) -> Dict[str, Any]:
+    reason: Dict[str, Any] = {"code": code, "message": message}
+    if observed is not None:
+        reason["observed"] = observed
+    if threshold is not None:
+        reason["threshold"] = threshold
+    return reason
+
+
+def _append_cross_market_rejection(
+    diagnostic: Optional[Dict[str, Any]],
+    reason: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    if diagnostic is None:
+        return None
+    updated = dict(diagnostic)
+    reasons = [dict(item) for item in (updated.get("rejection_reasons") or [])]
+    code = str(reason.get("code") or "")
+    if code and all(str(item.get("code") or "") != code for item in reasons):
+        reasons.append(reason)
+    updated["eligible"] = False
+    updated["rejection_reasons"] = reasons
+    updated["rejection_codes"] = [str(item.get("code") or "") for item in reasons]
+    return updated
 
 
 SCOUT_SCHEMA: Dict[str, Any] = {
@@ -1098,6 +1134,10 @@ class LiveTradeDecisionLoop:
         # payloads: market_ticker -> entry (+ "cached_at"). Pooled into the EV
         # gate as a second external prior when CROSS_MARKET_POOL_ENABLED.
         self._cross_market_probs: Dict[str, Dict[str, Any]] = {}
+        # Operator-facing explanation for each matched Polymarket candidate:
+        # market_ticker -> diagnostic (+ "cached_at"). Populated even when
+        # pooling is disabled so CROSS_MARKET_POOL_ENABLED can be shadow-audited.
+        self._cross_market_diagnostics: Dict[str, Dict[str, Any]] = {}
 
     async def _get_calibration_slope(self, market_type: Optional[str] = None) -> float:
         """
@@ -1331,17 +1371,21 @@ class LiveTradeDecisionLoop:
     def _harvest_cross_market_probabilities(self, payload: Dict[str, Any]) -> None:
         """
         Harvest matched Polymarket YES prices from the research payload so the
-        EV gate can pool an independent market's price as a second prior. Only
-        fresh, liquid, high-confidence matches are kept; everything else is
-        skipped (fail-closed). Gated by ``cross_market_pool_enabled``.
+        EV gate can pool an independent market's price as a second prior.
+
+        Every match gets a diagnostic entry, even when pooling is disabled, so
+        operators can shadow-audit CROSS_MARKET_POOL_ENABLED before opting in.
+        Only fresh, liquid, unambiguous, high-confidence matches are eligible
+        for the pool cache; everything else is kept as an explicit rejection.
         """
         try:
-            if not bool(getattr(settings.trading, "cross_market_pool_enabled", False)):
-                return
             context = payload.get("cross_market_context") or {}
             matches = context.get("matches") or []
             if not isinstance(matches, list):
                 return
+            pool_enabled = bool(
+                getattr(settings.trading, "cross_market_pool_enabled", False)
+            )
             min_conf = float(
                 getattr(settings.trading, "cross_market_min_mapping_confidence", 0.65) or 0.65
             )
@@ -1352,33 +1396,153 @@ class LiveTradeDecisionLoop:
                 getattr(settings.trading, "cross_market_max_age_seconds", 900.0) or 0.0
             )
             now = datetime.now(timezone.utc).timestamp()
+            grouped: Dict[str, List[Dict[str, Any]]] = {}
             for match in matches:
                 if not isinstance(match, dict):
                     continue
                 ticker = str(match.get("kalshi_ticker") or "").strip()
                 if not ticker:
                     continue
+                grouped.setdefault(ticker, []).append(match)
+
+            for ticker, ticker_matches in grouped.items():
+                ticker_matches.sort(
+                    key=lambda item: _safe_float(item.get("mapping_confidence"), 0.0),
+                    reverse=True,
+                )
+                match = ticker_matches[0]
+                self._cross_market_probs.pop(ticker, None)
+
                 yes_price = _safe_float(match.get("polymarket_yes_price"), -1.0)
-                if not (0.0 < yes_price < 1.0):
-                    continue
                 confidence = _safe_float(match.get("mapping_confidence"), 0.0)
-                if confidence < min_conf:
-                    continue
                 volume = _safe_float(match.get("polymarket_volume_usd"), 0.0)
+                last_trade_at = match.get("polymarket_last_trade_at")
+                age: Optional[float] = None
+                if max_age > 0:
+                    age = _polymarket_trade_age_seconds(last_trade_at)
+
+                ambiguity_hint = (
+                    match.get("ambiguous")
+                    or match.get("is_ambiguous")
+                    or match.get("ambiguous_match")
+                    or match.get("ambiguity_reason")
+                )
+                ambiguous = bool(ambiguity_hint) or len(ticker_matches) > 1
+                reasons: List[Dict[str, Any]] = []
+                if not pool_enabled:
+                    reasons.append(
+                        _cross_market_rejection_reason(
+                            "pooling_disabled",
+                            "CROSS_MARKET_POOL_ENABLED is not enabled.",
+                            observed=False,
+                            threshold=True,
+                        )
+                    )
+                if ambiguous:
+                    reasons.append(
+                        _cross_market_rejection_reason(
+                            "ambiguous_match",
+                            "Polymarket mapping is ambiguous for this Kalshi ticker.",
+                            observed=(
+                                len(ticker_matches)
+                                if len(ticker_matches) > 1
+                                else str(ambiguity_hint)
+                            ),
+                            threshold=1,
+                        )
+                    )
+                if not (0.0 < yes_price < 1.0):
+                    reasons.append(
+                        _cross_market_rejection_reason(
+                            "invalid_polymarket_price",
+                            "Polymarket YES price is missing or outside (0, 1).",
+                            observed=yes_price,
+                            threshold="0<p<1",
+                        )
+                    )
+                if confidence < min_conf:
+                    reasons.append(
+                        _cross_market_rejection_reason(
+                            "low_mapping_confidence",
+                            f"Mapping confidence {confidence:.3f} is below the pool floor {min_conf:.3f}.",
+                            observed=confidence,
+                            threshold=min_conf,
+                        )
+                    )
                 if min_volume > 0 and volume < min_volume:
-                    continue
+                    reasons.append(
+                        _cross_market_rejection_reason(
+                            "low_volume",
+                            f"Polymarket volume ${volume:.0f} is below the pool floor ${min_volume:.0f}.",
+                            observed=volume,
+                            threshold=min_volume,
+                        )
+                    )
                 # Staleness guard when a last-trade timestamp is available; a
                 # missing timestamp falls back to the 5-min snapshot cache +
                 # volume floor (parity convention: missing telemetry skips the
                 # check rather than failing the harvest).
-                if max_age > 0:
-                    age = _polymarket_trade_age_seconds(match.get("polymarket_last_trade_at"))
-                    if age is not None and age > max_age:
-                        continue
+                if age is not None and age > max_age:
+                    reasons.append(
+                        _cross_market_rejection_reason(
+                            "stale_last_trade",
+                            f"Polymarket last trade is {int(age)}s old, above the {int(max_age)}s max.",
+                            observed=age,
+                            threshold=max_age,
+                        )
+                    )
+
+                diagnostic = {
+                    "source": context.get("source") or "polymarket.gamma",
+                    "kalshi_ticker": ticker,
+                    "polymarket_id": match.get("polymarket_id") or match.get("market_id"),
+                    "polymarket_question": match.get("polymarket_question")
+                    or match.get("question"),
+                    "polymarket_yes_probability": _clamp(yes_price, lo=0.01, hi=0.99)
+                    if 0.0 < yes_price < 1.0
+                    else None,
+                    "mapping_confidence": confidence,
+                    "volume_usd": volume,
+                    "liquidity_usd": _safe_float(
+                        match.get("polymarket_liquidity_usd"), 0.0
+                    ),
+                    "last_trade_at": last_trade_at,
+                    "last_trade_age_seconds": age,
+                    "pooling_enabled": pool_enabled,
+                    "eligible": len(reasons) == 0,
+                    "rejection_reasons": reasons,
+                    "rejection_codes": [reason["code"] for reason in reasons],
+                    "thresholds": {
+                        "min_mapping_confidence": min_conf,
+                        "min_volume_usd": min_volume,
+                        "max_age_seconds": max_age,
+                    },
+                    "ambiguous": ambiguous,
+                    "candidate_count": len(ticker_matches),
+                    "ambiguous_candidates": [
+                        {
+                            "polymarket_id": item.get("polymarket_id")
+                            or item.get("market_id"),
+                            "polymarket_question": item.get("polymarket_question")
+                            or item.get("question"),
+                            "mapping_confidence": _safe_float(
+                                item.get("mapping_confidence"), 0.0
+                            ),
+                        }
+                        for item in ticker_matches[:3]
+                    ]
+                    if ambiguous
+                    else [],
+                    "cached_at": now,
+                }
+                self._cross_market_diagnostics[ticker] = diagnostic
+                if reasons:
+                    continue
                 self._cross_market_probs[ticker] = {
                     "polymarket_yes_probability": _clamp(yes_price, lo=0.01, hi=0.99),
                     "mapping_confidence": confidence,
                     "volume_usd": volume,
+                    "diagnostic": diagnostic,
                     "cached_at": now,
                 }
         except Exception as exc:  # telemetry only — never break the loop
@@ -1396,6 +1560,27 @@ class LiveTradeDecisionLoop:
             return None
         return entry
 
+    def _cross_market_diagnostic_entry(
+        self, market_ticker: str, *, max_age_seconds: float = 1800.0
+    ) -> Optional[Dict[str, Any]]:
+        """Fresh cross-market eligibility explanation for a ticker, if any."""
+        entry = self._cross_market_diagnostics.get(str(market_ticker or ""))
+        if not entry:
+            return None
+        cached_at = _safe_float(entry.get("cached_at"), 0.0)
+        age_seconds = datetime.now(timezone.utc).timestamp() - cached_at
+        if age_seconds <= max_age_seconds:
+            return dict(entry)
+        return _append_cross_market_rejection(
+            entry,
+            _cross_market_rejection_reason(
+                "cross_market_cache_stale",
+                "Cached cross-market eligibility diagnostic is too old for the EV gate.",
+                observed=age_seconds,
+                threshold=max_age_seconds,
+            ),
+        )
+
     def _resolve_runtime_mode(self) -> str:
         if bool(getattr(settings.trading, "live_trading_enabled", False)):
             return "live"
@@ -1409,6 +1594,11 @@ class LiveTradeDecisionLoop:
     def _new_decision_record(self, **kwargs: Any) -> LiveTradeDecision:
         runtime_mode = self._resolve_runtime_mode()
         is_live_trade = runtime_mode == "live"
+        if "payload_json" in kwargs:
+            kwargs["payload_json"] = attach_rollout_cohort_to_payload(
+                kwargs.get("payload_json"),
+                settings.trading,
+            )
         return LiveTradeDecision(
             created_at=datetime.now(timezone.utc),
             runtime_mode=runtime_mode,
@@ -2405,11 +2595,27 @@ class LiveTradeDecisionLoop:
         # cross-market consensus. Fails closed on any miss.
         # ------------------------------------------------------------------
         cross_market_pooled_from: Optional[Dict[str, Any]] = None
-        if (
-            weather_pooled_from is None
-            and sports_pooled_from is None
-            and bool(getattr(settings.trading, "cross_market_pool_enabled", False))
-        ):
+        cross_market_diagnostic = self._cross_market_diagnostic_entry(market_ticker)
+        cross_pool_enabled = bool(
+            getattr(settings.trading, "cross_market_pool_enabled", False)
+        )
+        if cross_market_diagnostic is not None and weather_pooled_from is not None:
+            cross_market_diagnostic = _append_cross_market_rejection(
+                cross_market_diagnostic,
+                _cross_market_rejection_reason(
+                    "superseded_by_weather_model",
+                    "Deterministic weather probability already anchored this EV gate.",
+                ),
+            )
+        if cross_market_diagnostic is not None and sports_pooled_from is not None:
+            cross_market_diagnostic = _append_cross_market_rejection(
+                cross_market_diagnostic,
+                _cross_market_rejection_reason(
+                    "superseded_by_sportsbook_model",
+                    "Sportsbook probability already anchored this EV gate.",
+                ),
+            )
+        if weather_pooled_from is None and sports_pooled_from is None and cross_pool_enabled:
             cross_entry = self._cross_market_entry(market_ticker)
             if cross_entry is not None:
                 poly_prob = _clamp(
@@ -2422,16 +2628,28 @@ class LiveTradeDecisionLoop:
                 )
                 from src.utils.probability_engine import pool_probabilities
 
-                weight_base = float(
-                    getattr(settings.trading, "cross_market_pool_weight_base", 0.20) or 0.20
+                raw_weight_base = getattr(
+                    settings.trading, "cross_market_pool_weight_base", 0.20
                 )
-                weight_cap = float(
-                    getattr(settings.trading, "cross_market_pool_weight_cap", 0.25) or 0.25
+                raw_weight_cap = getattr(
+                    settings.trading, "cross_market_pool_weight_cap", 0.25
                 )
+                weight_base = 0.20 if raw_weight_base is None else float(raw_weight_base)
+                weight_cap = 0.25 if raw_weight_cap is None else float(raw_weight_cap)
                 cross_pool_weight = _clamp(
                     weight_base * mapping_confidence, lo=0.0, hi=max(0.0, weight_cap)
                 )
-                if cross_pool_weight > 0:
+                if cross_pool_weight <= 0:
+                    cross_market_diagnostic = _append_cross_market_rejection(
+                        cross_market_diagnostic or cross_entry.get("diagnostic"),
+                        _cross_market_rejection_reason(
+                            "pool_weight_zero",
+                            "Configured cross-market pool weight is zero.",
+                            observed=cross_pool_weight,
+                            threshold=">0",
+                        ),
+                    )
+                else:
                     cross_pooled = pool_probabilities(
                         [
                             (fair_yes_for_gate, 1.0 - cross_pool_weight),
@@ -2448,6 +2666,17 @@ class LiveTradeDecisionLoop:
                             "pool_weight": cross_pool_weight,
                         }
                         fair_yes_for_gate = cross_pooled.probability
+                        cross_market_diagnostic = dict(
+                            cross_market_diagnostic
+                            or cross_entry.get("diagnostic")
+                            or {}
+                        )
+                        if cross_market_diagnostic:
+                            cross_market_diagnostic["pooled"] = True
+                            cross_market_diagnostic["eligible"] = True
+                            cross_market_diagnostic["pool_weight"] = cross_pool_weight
+                            cross_market_diagnostic["rejection_reasons"] = []
+                            cross_market_diagnostic["rejection_codes"] = []
                         self.logger.info(
                             "Pooled cross-market (Polymarket) probability into EV gate",
                             market_ticker=market_ticker,
@@ -2455,6 +2684,14 @@ class LiveTradeDecisionLoop:
                             polymarket=poly_prob,
                             pooled=fair_yes_for_gate,
                             mapping_confidence=mapping_confidence,
+                        )
+                    else:
+                        cross_market_diagnostic = _append_cross_market_rejection(
+                            cross_market_diagnostic or cross_entry.get("diagnostic"),
+                            _cross_market_rejection_reason(
+                                "pooling_failed",
+                                "Probability engine did not return a cross-market pooled probability.",
+                            ),
                         )
 
         # ------------------------------------------------------------------
@@ -2533,15 +2770,12 @@ class LiveTradeDecisionLoop:
                 )
                 return False
 
-        # A limit priced inside the spread rests on the book and earns maker
-        # fee treatment (1.75% vs 7%); the EV gate should not tax a resting
-        # order with taker fees it will never pay.
-        side_ask = (
-            yes_ask
-            if intent_side == "YES"
-            else _safe_float(selected_market.get("no_ask"), 0.0)
-        )
-        expects_maker_entry = bool(side_ask > 0 and limit_price < side_ask - 1e-9)
+        # Entries are always executed as a fill-or-kill order that crosses to
+        # the ask (execute_position, paper and live alike), so the fill is a
+        # TAKER fill whatever the limit price. Costing a below-ask limit at
+        # maker fees understated the entry cost and let negative-EV trades
+        # through the gate.
+        expects_maker_entry = False
 
         raw_disagreement = final_intent.get("fair_yes_disagreement")
         try:
@@ -2639,9 +2873,11 @@ class LiveTradeDecisionLoop:
             min_net_edge=effective_min_net_edge,
             disagreement=intent_disagreement,
         )
+        rollout_cohort = build_rollout_cohort_metadata(settings.trading)
         gate_snapshot = {
             # Recorded as the calibration training label — deliberately the
             # PRE-meta-model pooled value (see above).
+            "rollout_cohort": rollout_cohort,
             "fair_yes_probability": pre_meta_fair_yes_for_gate,
             "meta_adjusted_fair_yes_probability": gate_fair_yes,
             "market_yes_midpoint": market_yes_mid,
@@ -2664,6 +2900,7 @@ class LiveTradeDecisionLoop:
             "weather_model": weather_pooled_from,
             "sports_model": sports_pooled_from,
             "cross_market_model": cross_market_pooled_from,
+            "cross_market_diagnostic": cross_market_diagnostic,
             "member_probabilities": final_intent.get("member_probabilities") or [],
         }
         if not gate["approved"]:
@@ -2792,6 +3029,12 @@ class LiveTradeDecisionLoop:
             confidence=_safe_float(final_intent.get("confidence"), 0.0),
             market_volatility=max(_safe_float(selected_market.get("yes_spread"), 0.05), 0.05),
             time_to_expiry_days=max(_safe_float(selected_event.get("hours_to_expiry"), 6.0) / 24.0, 0.25),
+            # Stops trigger on the held side's bid; keep the stop below the
+            # bid at entry so the spread alone cannot stop the position out.
+            entry_bid=(
+                (yes_bid if intent_side == "YES" else _safe_float(selected_market.get("no_bid"), 0.0))
+                or None
+            ),
         )
         position = Position(
             market_id=market_ticker,
@@ -2824,14 +3067,55 @@ class LiveTradeDecisionLoop:
             return False
 
         position.id = position_id
-        success = await self.execute_position_fn(
-            position=position,
-            live_mode=live_mode,
-            db_manager=self.db_manager,
-            kalshi_client=self.kalshi_client,
-            shadow_mode=runtime_mode == "shadow",
-            paper_market_info=selected_market if not live_mode else None,
-        )
+        try:
+            success = await self.execute_position_fn(
+                position=position,
+                live_mode=live_mode,
+                db_manager=self.db_manager,
+                kalshi_client=self.kalshi_client,
+                shadow_mode=runtime_mode == "shadow",
+                paper_market_info=selected_market if not live_mode else None,
+                shadow_evidence_payload={
+                    "rollout_cohort": rollout_cohort,
+                    "gate_snapshot": gate_snapshot,
+                    "decision_run_id": run_id,
+                    "execution_mode": execution_mode_label,
+                    "event_ticker": final_intent.get("event_ticker"),
+                    "market_ticker": final_intent.get("market_ticker"),
+                },
+            )
+        except Exception as exc:
+            # The row was inserted as "open" before execution. Whatever went
+            # wrong, it must not be left open with no fill behind it. The
+            # executor stamps entry_order_id on the position as soon as a
+            # fill exists, so a row that has one is a real holding and stays
+            # open for the tracker; everything else is voided.
+            filled_before_error = bool(position.entry_order_id)
+            if not filled_before_error:
+                await self.db_manager.update_position_status(position_id, "voided")
+            self.logger.error(
+                "Live-trade execution raised",
+                market_ticker=market_ticker,
+                position_id=position_id,
+                position_voided=not filled_before_error,
+                error=str(exc),
+            )
+            await self._record_execution_status(
+                run_id=run_id,
+                final_intent=final_intent,
+                status="error",
+                summary=(
+                    f"Execution raised {type(exc).__name__}: {exc}. "
+                    + (
+                        "A fill was already recorded, so the position was left open."
+                        if filled_before_error
+                        else "The unfilled position row was voided."
+                    )
+                ),
+                error="execution_exception",
+                quantity=quantity,
+            )
+            return False
         if success:
             await self.db_manager.update_position_execution_details(
                 position.id,

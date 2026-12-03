@@ -5,6 +5,7 @@ Trade execution helpers for live and paper positions.
 from __future__ import annotations
 
 from datetime import datetime
+import json
 import math
 import uuid
 from typing import Any, Dict, Optional
@@ -20,6 +21,8 @@ from src.utils.database import (
 )
 from src.utils.execution_safety import evaluate_pre_execution_safety
 from src.utils.kalshi_normalization import (
+    RESOLVED_MARKET_STATUSES,
+    get_settlement_price,
     build_limit_order_price_fields,
     dollars_to_cents,
     find_fill_price_for_order,
@@ -37,6 +40,7 @@ from src.utils.kalshi_normalization import (
     is_tradeable_market,
 )
 from src.utils.logging_setup import get_trading_logger
+from src.utils.rollout_cohort import rollout_cohort_id
 from src.utils.trade_pricing import (
     FeeMetadata,
     calculate_entry_cost,
@@ -102,6 +106,31 @@ def _validate_entry_liquidity(
     )
 
 
+def _keep_stop_below_entry_bid(
+    *,
+    position: Position,
+    fill_price: float,
+    market_info: Optional[Dict[str, Any]],
+) -> None:
+    """
+    Keep a filled position's stop one tick below both its fill and the entry-time bid.
+
+    The tracker triggers stops on the held side's bid (the price the position
+    can be sold at). An entry crosses to the ask, so a stop that sits inside
+    the entry-time spread would fire on the first tracking pass with no
+    adverse move. Applied identically to paper and live fills.
+    """
+    if not position.stop_loss_price:
+        return
+    from src.utils.stop_loss_calculator import StopLossCalculator
+
+    stop = StopLossCalculator.clamp_stop_below_entry(fill_price, position.stop_loss_price)
+    entry_bid = get_best_bid_price(market_info, position.side) if market_info else 0.0
+    if 0 < entry_bid < fill_price:
+        stop = StopLossCalculator.clamp_stop_below_entry(entry_bid, stop)
+    position.stop_loss_price = stop
+
+
 def _get_simulated_order_id(*, prefix: str, position: Position) -> str:
     """Build a deterministic-ish local order identifier for paper fills."""
     return f"{prefix}_{position.market_id}_{position.side}_{uuid.uuid4().hex[:12]}"
@@ -112,6 +141,34 @@ def _resolve_shadow_mode(shadow_mode: Optional[bool]) -> bool:
     if shadow_mode is None:
         return bool(getattr(settings.trading, "shadow_mode_enabled", False))
     return bool(shadow_mode)
+
+
+async def _live_enable_preflight_allows_order(
+    *,
+    db_manager: DatabaseManager,
+    logger: Any,
+) -> bool:
+    """Return False when the live-enable preflight closes the order path."""
+    from src.utils.live_enable_preflight import (
+        LiveEnablePreflightError,
+        ensure_live_enable_preflight_passes,
+        live_enable_preflight_flags_set,
+        render_live_enable_preflight_report,
+    )
+
+    if not live_enable_preflight_flags_set():
+        return True
+
+    try:
+        await ensure_live_enable_preflight_passes(
+            db_manager=db_manager,
+            live_order_requested=True,
+            refresh_calibration=False,
+        )
+        return True
+    except LiveEnablePreflightError as exc:
+        logger.error(render_live_enable_preflight_report(exc.report))
+        return False
 
 
 async def _resolve_market_fee_metadata(
@@ -349,6 +406,7 @@ async def _record_shadow_entry_order(
     market_info: Dict[str, Any],
     placed_at: datetime,
     orderbook: Optional[Dict[str, Any]] = None,
+    shadow_evidence_payload: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Persist a shadow comparison entry order for a position."""
     shadow_fill_price: Optional[float] = top_of_book_price
@@ -387,6 +445,12 @@ async def _record_shadow_entry_order(
             filled_price=shadow_fill_price,
             target_price=top_of_book_price,
             position_id=position.id,
+            rollout_cohort=rollout_cohort_id(shadow_evidence_payload),
+            payload_json=(
+                json.dumps(shadow_evidence_payload, default=str, sort_keys=True)
+                if shadow_evidence_payload
+                else None
+            ),
         )
     )
 
@@ -523,28 +587,32 @@ def _normalize_book_levels(
     orderbook: Dict[str, Any], side: str, *, ascending: bool
 ) -> list[tuple[float, float]]:
     """
-    Return sorted `(price, size)` levels for the resting side that an entry order
-    would lift. For buying YES (side="YES") we want the ask side of the YES book;
-    the Kalshi orderbook payload stores the ask side as the requested side's list
-    (the resting sell orders), so the caller picks `ascending=True` to walk from
-    cheapest ask to deepest.
+    Return sorted `(price, size)` ASK levels an entry order on ``side`` would lift.
+
+    Kalshi's orderbook payload lists only resting BIDS for each side (``yes`` /
+    ``no``, or ``yes_dollars`` / ``no_dollars``). There is no ask list: an offer
+    to sell YES at ``p`` is the same order as a bid to buy NO at ``1 - p``. So
+    the asks for one side are derived from the opposite side's bids. Reading the
+    same side's list as asks would "fill" a paper buy at the cheapest resting
+    bid - far below any price a real order could get.
     """
-    raw_levels = orderbook.get(f"{side.lower()}_dollars") or orderbook.get(side.lower(), [])
+    opposite = "no" if side.lower() == "yes" else "yes"
+    raw_levels = orderbook.get(f"{opposite}_dollars") or orderbook.get(opposite, [])
     levels: list[tuple[float, float]] = []
 
     for level in raw_levels or []:
         if not isinstance(level, (list, tuple)) or len(level) < 2:
             continue
         try:
-            price = float(level[0])
+            bid_price = float(level[0])
             size = float(level[1])
         except (TypeError, ValueError):
             continue
-        if price > 1.0:
-            price = price / 100.0
-        if price <= 0 or size <= 0:
+        if bid_price > 1.0:
+            bid_price = bid_price / 100.0
+        if bid_price <= 0 or bid_price >= 1.0 or size <= 0:
             continue
-        levels.append((price, size))
+        levels.append((round(1.0 - bid_price, 6), size))
 
     levels.sort(key=lambda item: item[0], reverse=not ascending)
     return levels
@@ -1175,12 +1243,14 @@ async def reconcile_simulated_exit_orders(
             exit_maker = True
             charge_exit_fee = True
 
-            if market_status in {"closed", "settled", "finalized"}:
-                market_result = get_market_result(market_info)
-                if market_result:
-                    exit_price = 1.0 if str(market_result).upper() == position.side.upper() else 0.0
-                else:
-                    exit_price = get_best_bid_price(market_info, position.side) or float(order.price)
+            if market_status in RESOLVED_MARKET_STATUSES:
+                exit_price = get_settlement_price(
+                    market_status, get_market_result(market_info), position.side
+                )
+                if exit_price is None:
+                    # Trading stopped but no YES/NO result yet: leave the
+                    # order and position alone until the market settles.
+                    continue
                 rationale_suffix = f"PAPER MARKET RESOLUTION @ ${exit_price:.4f}"
                 exit_maker = False
                 charge_exit_fee = False
@@ -1240,6 +1310,7 @@ async def execute_position(
     *,
     shadow_mode: Optional[bool] = None,
     paper_market_info: Optional[Dict[str, Any]] = None,
+    shadow_evidence_payload: Optional[Dict[str, Any]] = None,
 ) -> bool:
     """
     Execute a single trade position.
@@ -1381,6 +1452,11 @@ async def execute_position(
         position.entry_fee = entry_cost["fee"]
         position.contracts_cost = entry_cost["contracts_cost"]
         position.entry_order_id = order_id
+        _keep_stop_below_entry_bid(
+            position=position,
+            fill_price=paper_entry_price,
+            market_info=market_info,
+        )
         await _record_filled_paper_entry_order(
             position=position,
             db_manager=db_manager,
@@ -1410,6 +1486,7 @@ async def execute_position(
                     market_info=market_info,
                     placed_at=filled_at,
                     orderbook=orderbook,
+                    shadow_evidence_payload=shadow_evidence_payload,
                 )
             except Exception as exc:
                 logger.warning(
@@ -1440,6 +1517,16 @@ async def execute_position(
             f"+ fees ${entry_cost['fee']:.2f} = ${entry_cost['total_cost']:.2f}"
         )
         return True
+
+    if not await _live_enable_preflight_allows_order(
+        db_manager=db_manager,
+        logger=logger,
+    ):
+        logger.error(
+            "Skipping live entry for %s: live-enable preflight failed closed",
+            position.market_id,
+        )
+        return False
 
     logger.warning(f"PLACING LIVE ORDER - real money will be used for {position.market_id}")
 
@@ -1535,6 +1622,12 @@ async def execute_position(
             )
             return False
 
+        # Stamp the fill on the position immediately: callers use
+        # entry_order_id to tell "raised after a real fill" (keep the row)
+        # from "raised with nothing filled" (void the row).
+        position.live = True
+        position.entry_order_id = order_info.get("order_id") or client_order_id
+
         fill_price = await _reconcile_fill_price(
             kalshi_client=kalshi_client,
             ticker=position.market_id,
@@ -1598,6 +1691,11 @@ async def execute_position(
             position.entry_fee = estimated_entry_fee
         position.contracts_cost = fill_price * fill_quantity
         position.entry_order_id = order_info.get("order_id") or client_order_id
+        _keep_stop_below_entry_bid(
+            position=position,
+            fill_price=fill_price,
+            market_info=market_info,
+        )
         await db_manager.update_position_execution_details(
             position.id,
             entry_price=fill_price,
@@ -1626,6 +1724,7 @@ async def execute_position(
                     market_info=market_info,
                     placed_at=shadow_placed_at,
                     orderbook=shadow_orderbook,
+                    shadow_evidence_payload=shadow_evidence_payload,
                 )
             except Exception as exc:
                 logger.warning(
@@ -1641,6 +1740,291 @@ async def execute_position(
     except KalshiAPIError as exc:
         logger.error(f"FAILED to place LIVE order for {position.market_id}: {exc}")
         return False
+
+
+async def get_live_resting_exit_orders(
+    *,
+    position: Position,
+    kalshi_client: KalshiClient,
+) -> list[Dict[str, Any]]:
+    """
+    Return the sell orders currently resting on Kalshi for this position's side.
+
+    The exchange is the source of truth for live resting orders (nothing is
+    persisted locally for them). Raises when the lookup fails so callers fail
+    closed instead of stacking a second sell on top of an unseen one.
+    """
+    response = await kalshi_client.get_orders(
+        ticker=position.market_id,
+        status="resting",
+        limit=100,
+    )
+    orders = response.get("orders", []) if isinstance(response, dict) else []
+    return [
+        order
+        for order in orders
+        if isinstance(order, dict)
+        and str(order.get("action", "")).lower() == "sell"
+        and str(order.get("side", "")).lower() == position.side.lower()
+    ]
+
+
+async def execute_live_position_exit(
+    *,
+    position: Position,
+    limit_price: float,
+    exit_reason: str,
+    db_manager: DatabaseManager,
+    kalshi_client: KalshiClient,
+    market_info: Optional[Dict[str, Any]] = None,
+    shadow_mode: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """
+    Sell a live position with an immediate-or-cancel, reduce-only limit and
+    book the exit from the confirmed fill only.
+
+    - Any sell already resting for the position is cancelled first, so the
+      resting + new sell quantity can never exceed the holding.
+    - Nothing rests afterwards (IOC), so repeated tracking cycles cannot stack
+      orders.
+    - The position row is closed (or, on a partial fill, reduced) only for the
+      quantity Kalshi reports as filled. If the order fails or does not fill,
+      the row is left open and nothing is logged as a trade.
+    """
+    logger = get_trading_logger("live_position_exit")
+    shadow_mode = _resolve_shadow_mode(shadow_mode)
+    result: Dict[str, Any] = {
+        "success": False,
+        "orders_placed": 0,
+        "filled_quantity": 0.0,
+        "positions_closed": 0,
+        "exit_price": None,
+        "net_pnl": 0.0,
+        "fees_paid": 0.0,
+        "order_id": None,
+    }
+
+    position_quantity = float(position.quantity or 0.0)
+    if position.id is None or position_quantity <= 0:
+        logger.warning(
+            "Cannot exit %s %s: position is not persisted or has no quantity.",
+            position.market_id,
+            position.side,
+        )
+        return result
+    if not 0 < float(limit_price or 0.0) < 1:
+        logger.warning(
+            "Cannot exit %s %s: sell price %.4f is not executable.",
+            position.market_id,
+            position.side,
+            float(limit_price or 0.0),
+        )
+        return result
+
+    if not await _live_enable_preflight_allows_order(db_manager=db_manager, logger=logger):
+        logger.error(
+            "Skipping live exit for %s: live-enable preflight failed closed",
+            position.market_id,
+        )
+        return result
+
+    try:
+        resting_orders = await get_live_resting_exit_orders(
+            position=position,
+            kalshi_client=kalshi_client,
+        )
+        for order in resting_orders:
+            order_id = order.get("order_id")
+            if not order_id:
+                raise ValueError("resting exit order has no order_id")
+            await kalshi_client.cancel_order(order_id)
+            logger.info(
+                "Cancelled resting live exit order %s for %s before %s exit.",
+                order_id,
+                position.market_id,
+                exit_reason,
+            )
+    except Exception as exc:
+        logger.error(
+            f"Could not verify/cancel resting exit orders for {position.market_id}; "
+            f"not sending another sell: {exc}"
+        )
+        return result
+
+    client_order_id = str(uuid.uuid4())
+    order_params = {
+        "ticker": position.market_id,
+        "client_order_id": client_order_id,
+        "side": position.side.lower(),
+        "action": "sell",
+        "count": position_quantity,
+        "type_": "limit",
+        "time_in_force": "immediate_or_cancel",
+        "reduce_only": True,
+        **build_limit_order_price_fields(position.side, limit_price),
+    }
+    try:
+        logger.warning(
+            f"PLACING LIVE EXIT ({exit_reason}): sell {position_quantity} {position.side} "
+            f"{position.market_id} IOC at ${limit_price:.4f}"
+        )
+        response = await kalshi_client.place_order(**order_params)
+    except Exception as exc:
+        logger.error(f"Live exit order failed for {position.market_id}: {exc}")
+        return result
+
+    order_info = response.get("order", {}) if isinstance(response, dict) else {}
+    if not isinstance(order_info, dict) or not order_info:
+        logger.error(f"Live exit order for {position.market_id} returned no order: {response}")
+        return result
+
+    result["orders_placed"] = 1
+    result["order_id"] = order_info.get("order_id") or client_order_id
+    order_status = str(order_info.get("status", "")).lower()
+    filled_quantity = float(get_order_fill_count(order_info) or 0.0)
+    if filled_quantity <= 0 and order_status in {"filled", "executed", "completed"}:
+        filled_quantity = position_quantity
+    filled_quantity = min(filled_quantity, position_quantity)
+    if filled_quantity <= 0:
+        logger.warning(
+            f"Live exit order {result['order_id']} for {position.market_id} did not fill "
+            f"(status={order_status or 'unknown'}); position stays open."
+        )
+        return result
+
+    # A sell limit can only fill at or above its limit; if the payload's cost
+    # fields imply otherwise, book the conservative limit price.
+    fill_price = get_order_average_fill_price(order_info, side=position.side) or 0.0
+    if not (limit_price - 1e-9 <= fill_price < 1.0):
+        fill_price = float(limit_price)
+
+    if not market_info:
+        try:
+            market_response = await kalshi_client.get_market(position.market_id)
+            market_info = market_response.get("market", {}) if isinstance(market_response, dict) else {}
+        except Exception:
+            market_info = {}
+    fee_metadata = (
+        await _resolve_market_fee_metadata(
+            kalshi_client=kalshi_client,
+            ticker=position.market_id,
+            market_info=market_info,
+        )
+        if market_info
+        else FeeMetadata()
+    )
+
+    actual_exit_fee, _maker_hint = _extract_reported_order_fee(order_info)
+    if actual_exit_fee is None:
+        actual_exit_fee = await resolve_live_order_fee(
+            kalshi_client=kalshi_client,
+            ticker=position.market_id,
+            client_order_id=client_order_id,
+            order_response=response,
+            maker=False,
+        )
+
+    fraction = filled_quantity / position_quantity
+    has_stored_entry_costs = bool(
+        position.entry_order_id or position.contracts_cost > 0 or position.entry_fee > 0
+    )
+    exited_at = datetime.now()
+    pnl_details = calculate_position_pnl(
+        entry_price=position.entry_price,
+        exit_price=fill_price,
+        quantity=filled_quantity,
+        entry_maker=_strategy_entry_is_maker(position.strategy),
+        exit_maker=False,
+        charge_entry_fee=True,
+        charge_exit_fee=True,
+        entry_fee_override=(position.entry_fee * fraction) if has_stored_entry_costs else None,
+        exit_fee_override=actual_exit_fee,
+        entry_trade_ts=position.timestamp,
+        exit_fee_type=fee_metadata.fee_type,
+        exit_fee_multiplier=fee_metadata.fee_multiplier,
+        exit_fee_waiver_expiration_time=fee_metadata.fee_waiver_expiration_time,
+        exit_trade_ts=exited_at,
+    )
+    await db_manager.add_trade_log(
+        TradeLog(
+            market_id=position.market_id,
+            side=position.side,
+            entry_price=position.entry_price,
+            exit_price=fill_price,
+            quantity=filled_quantity,
+            pnl=pnl_details["net_pnl"],
+            entry_timestamp=position.timestamp,
+            exit_timestamp=exited_at,
+            rationale=f"{position.rationale} | LIVE EXIT: {exit_reason}",
+            entry_fee=pnl_details["entry_fee"],
+            exit_fee=pnl_details["exit_fee"],
+            fees_paid=pnl_details["fees_paid"],
+            contracts_cost=(
+                position.contracts_cost * fraction
+                if position.contracts_cost > 0
+                else position.entry_price * filled_quantity
+            ),
+            live=True,
+            strategy=position.strategy,
+        )
+    )
+
+    if filled_quantity >= position_quantity - 1e-9:
+        await db_manager.update_position_status(position.id, "closed")
+        result["positions_closed"] = 1
+    else:
+        remaining_quantity = position_quantity - filled_quantity
+        position.entry_fee = float(position.entry_fee or 0.0) * (1.0 - fraction)
+        position.contracts_cost = float(position.contracts_cost or 0.0) * (1.0 - fraction)
+        position.quantity = remaining_quantity
+        await db_manager.update_position_execution_details(
+            position.id,
+            entry_price=position.entry_price,
+            quantity=remaining_quantity,
+            entry_fee=position.entry_fee,
+            contracts_cost=position.contracts_cost,
+        )
+        logger.warning(
+            f"Live exit for {position.market_id} partially filled "
+            f"({filled_quantity:.2f}/{position_quantity:.2f}); {remaining_quantity:.2f} contracts stay open."
+        )
+
+    result.update(
+        success=True,
+        filled_quantity=filled_quantity,
+        exit_price=fill_price,
+        net_pnl=float(pnl_details["net_pnl"]),
+        fees_paid=float(pnl_details["fees_paid"]),
+    )
+
+    try:
+        await _record_live_exit_fee_divergence_if_filled(
+            position=position,
+            limit_price=limit_price,
+            db_manager=db_manager,
+            kalshi_client=kalshi_client,
+            client_order_id=client_order_id,
+            order_response=response,
+            fee_metadata=fee_metadata,
+            allow_partial_fill=True,
+        )
+    except Exception as exc:
+        logger.debug(f"Could not record exit fee divergence for {position.market_id}: {exc}")
+    if shadow_mode:
+        try:
+            await _record_shadow_sell_limit_order(
+                position=position,
+                limit_price=limit_price,
+                db_manager=db_manager,
+                market_info=market_info or {},
+            )
+        except Exception as exc:
+            logger.warning(
+                "Could not persist shadow sell order for %s; live exit remains unchanged.",
+                position.market_id,
+                error=str(exc),
+            )
+    return result
 
 
 async def place_sell_limit_order(
@@ -1722,6 +2106,16 @@ async def place_sell_limit_order(
                 f"at ${limit_price:.4f} for {position.market_id}"
             )
             return bool(paper_result.get("success"))
+
+        if not await _live_enable_preflight_allows_order(
+            db_manager=db_manager,
+            logger=logger,
+        ):
+            logger.error(
+                "Skipping live sell limit for %s: live-enable preflight failed closed",
+                position.market_id,
+            )
+            return False
 
         logger.info(
             f"Placing SELL LIMIT order: {position.quantity} {side.upper()} at ${limit_price:.4f} for {position.market_id}"
@@ -1840,7 +2234,7 @@ async def place_profit_taking_orders(
                 if not market_data:
                     logger.warning(f"Could not get market data for {position.market_id}")
                     continue
-                if get_market_status(market_data) in {"closed", "settled", "finalized"}:
+                if get_market_status(market_data) in RESOLVED_MARKET_STATUSES:
                     continue
 
                 current_price = get_mid_price(market_data, position.side)
@@ -1878,19 +2272,32 @@ async def place_profit_taking_orders(
                         price=current_price * 0.98,
                     )
                     if live_mode:
-                        success = await place_sell_limit_order(
+                        # Immediate-or-cancel instead of a resting GTC: a new
+                        # GTC every tracking cycle stacked sells beyond the
+                        # holding, and a resting fill was never booked. The
+                        # IOC fills only when the bid reaches the target and
+                        # the DB row closes from the confirmed fill.
+                        live_exit = await execute_live_position_exit(
                             position=position,
                             limit_price=sell_price,
+                            exit_reason="profit_taking",
                             db_manager=db_manager,
                             kalshi_client=kalshi_client,
-                            live_mode=True,
+                            market_info=market_data,
                             shadow_mode=shadow_mode,
                         )
-                        if success:
-                            results["orders_placed"] += 1
-                            logger.info(f"Profit-taking order placed for {position.market_id}")
+                        results["orders_placed"] += int(live_exit.get("orders_placed", 0))
+                        results["positions_closed"] += int(live_exit.get("positions_closed", 0))
+                        if float(live_exit.get("filled_quantity", 0.0)) > 0:
+                            logger.info(
+                                f"Live profit-taking exit filled for {position.market_id}: "
+                                f"net=${float(live_exit['net_pnl']):.2f}"
+                            )
                         else:
-                            logger.error(f"Failed to place profit-taking order for {position.market_id}")
+                            logger.info(
+                                f"Live profit-taking sell for {position.market_id} at "
+                                f"${sell_price:.4f} did not fill; will retry next cycle"
+                            )
                     else:
                         paper_result = await submit_simulated_sell_limit_order(
                             position=position,
@@ -1975,7 +2382,7 @@ async def place_stop_loss_orders(
                 if not market_data:
                     logger.warning(f"Could not get market data for {position.market_id}")
                     continue
-                if get_market_status(market_data) in {"closed", "settled", "finalized"}:
+                if get_market_status(market_data) in RESOLVED_MARKET_STATUSES:
                     continue
 
                 current_price = get_mid_price(market_data, position.side)
@@ -1989,24 +2396,38 @@ async def place_stop_loss_orders(
                         market_info=market_data,
                         price=max(0.01, position.entry_price * (1 + stop_loss_threshold * 1.1)),
                     )
+                    # A stop is a marketable exit, not a resting offer. After a
+                    # gap down the bid is already below the computed stop
+                    # level; a limit left there sits above the market forever,
+                    # so sell at the bid (taker) whenever it is at/below it.
+                    best_bid = get_best_bid_price(market_data, position.side)
+                    if 0 < best_bid < stop_price:
+                        stop_price = best_bid
                     logger.info(
                         f"STOP LOSS TRIGGERED: {position.market_id} - {loss_pct:.1%} loss (${unrealized_pnl:.2f})"
                     )
 
                     if live_mode:
-                        success = await place_sell_limit_order(
+                        live_exit = await execute_live_position_exit(
                             position=position,
                             limit_price=stop_price,
+                            exit_reason="stop_loss",
                             db_manager=db_manager,
                             kalshi_client=kalshi_client,
-                            live_mode=True,
+                            market_info=market_data,
                             shadow_mode=shadow_mode,
                         )
-                        if success:
-                            results["orders_placed"] += 1
-                            logger.info(f"Stop-loss order placed for {position.market_id}")
+                        results["orders_placed"] += int(live_exit.get("orders_placed", 0))
+                        results["positions_closed"] += int(live_exit.get("positions_closed", 0))
+                        if float(live_exit.get("filled_quantity", 0.0)) > 0:
+                            logger.info(
+                                f"Live stop-loss exit filled for {position.market_id}: "
+                                f"net=${float(live_exit['net_pnl']):.2f}"
+                            )
                         else:
-                            logger.error(f"Failed to place stop-loss order for {position.market_id}")
+                            logger.error(
+                                f"Live stop-loss sell for {position.market_id} did not fill; position stays open"
+                            )
                     else:
                         paper_result = await submit_simulated_sell_limit_order(
                             position=position,

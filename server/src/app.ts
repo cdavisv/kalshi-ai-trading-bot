@@ -3,7 +3,7 @@ import { isIP } from "node:net";
 import Fastify from "fastify";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import cors from "@fastify/cors";
-import { z } from "zod";
+import { z, ZodError } from "zod";
 import { serverConfig } from "./config.js";
 import {
   clearPaperTradingDataPayload,
@@ -23,6 +23,7 @@ import {
   submitLiveTradeDecisionFeedbackPayload
 } from "./services/dashboardService.js";
 import { queueAnalysisRequest } from "./services/analysisService.js";
+import { getFollowPayload, getStocksPayload } from "./services/stocksService.js";
 import { liveStreamHub } from "./services/liveStreamHub.js";
 import { buildDashboardOrigins } from "./corsOrigins.js";
 
@@ -83,8 +84,38 @@ function isLoopbackRequest(request: FastifyRequest): boolean {
   return isLoopbackIpAddress(request.raw.socket.remoteAddress);
 }
 
+function isLoopbackHostHeader(value: string): boolean {
+  const match = value.trim().toLowerCase().match(/^(\[[0-9a-f:]+\]|[^:\[\]]+)(?::\d+)?$/);
+  if (!match) {
+    return false;
+  }
+
+  return match[1] === "localhost" || match[1] === "127.0.0.1" || match[1] === "[::1]";
+}
+
+// A loopback socket alone does not prove the request came from the dashboard:
+// any web page can fire a no-cors POST at 127.0.0.1 (CSRF) and a rebound DNS
+// name resolves to loopback too. Trust loopback only when the Host header is a
+// loopback name and any Origin header is one of the dashboard origins.
+function isTrustedLoopbackMutation(request: FastifyRequest): boolean {
+  if (!isLoopbackRequest(request)) {
+    return false;
+  }
+
+  if (!isLoopbackHostHeader(getHeaderValue(request.headers.host))) {
+    return false;
+  }
+
+  const origin = request.headers.origin;
+  if (origin !== undefined && !dashboardOrigins.has(getHeaderValue(origin).trim())) {
+    return false;
+  }
+
+  return true;
+}
+
 function enforceDashboardMutationAuth(request: FastifyRequest, reply: FastifyReply): boolean {
-  if (isLoopbackRequest(request)) {
+  if (isTrustedLoopbackMutation(request)) {
     return true;
   }
 
@@ -116,6 +147,22 @@ export async function buildServer() {
 
   await app.register(cors, {
     origin: Array.from(dashboardOrigins)
+  });
+
+  app.setErrorHandler((error, _request, reply) => {
+    if (error instanceof ZodError) {
+      reply.code(400);
+      return reply.send({
+        ok: false,
+        error: "invalid_request",
+        message: error.issues
+          .map((issue) => `${issue.path.join(".") || "request"}: ${issue.message}`)
+          .join("; "),
+        issues: error.issues
+      });
+    }
+
+    return reply.send(error);
   });
 
   app.get("/health", async () => ({
@@ -187,6 +234,8 @@ export async function buildServer() {
     return getSafetyPayload(query);
   });
   app.get("/api/quick-flip", async () => getQuickFlipPayload());
+  app.get("/api/stocks", async () => getStocksPayload());
+  app.get("/api/follow", async () => getFollowPayload());
   app.put("/api/quick-flip/config", async (request, reply) => {
     if (!enforceDashboardMutationAuth(request, reply)) {
       return;
@@ -236,7 +285,7 @@ export async function buildServer() {
 
     const payload = clearAllDataPayload();
     if (!payload.ok) {
-      reply.code(500);
+      reply.code(payload.blockedReason ? 409 : 500);
       return payload;
     }
 

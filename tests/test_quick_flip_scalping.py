@@ -44,10 +44,10 @@ def test_estimate_trade_profit_includes_fees():
         quantity=25,
     )
 
-    # Quick-flip entries are post-only maker, so the identification gate prices
-    # a maker entry fee (not taker) — derived here to stay in lockstep with the
-    # fee schedule rather than hardcoding a magic number.
-    entry_fee = estimate_kalshi_fee(0.18, 25, maker=True)
+    # The gate prices an entry that crosses at the ask — exactly what the paper
+    # executor books (taker fill, taker fee) — so it must charge the taker
+    # entry fee. Derived here to stay in lockstep with the fee schedule.
+    entry_fee = estimate_kalshi_fee(0.18, 25, maker=False)
     exit_fee = estimate_kalshi_fee(0.23, 25, maker=True)
     assert estimate["gross_profit"] == pytest.approx(1.25)
     assert estimate["fees_paid"] == pytest.approx(entry_fee + exit_fee)
@@ -221,9 +221,10 @@ async def test_evaluate_price_opportunity_raises_target_to_fee_adjusted_exit():
     )
 
     assert opportunity is not None
-    # With the maker entry fee (entries are post-only), the lowest profitable
-    # exit clears one tick sooner than under the old taker-fee assumption.
-    assert opportunity.exit_price == pytest.approx(0.21)
+    # With the taker entry fee the paper executor actually charges (the entry
+    # crosses at the ask), the lowest profitable exit is one tick higher than
+    # under the old, optimistic maker-fee assumption.
+    assert opportunity.exit_price == pytest.approx(0.22)
     assert opportunity.expected_profit > 0
 
 

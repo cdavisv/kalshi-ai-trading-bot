@@ -198,6 +198,32 @@ def get_market_result(market_info: Dict[str, Any]) -> str:
     return str(market_info.get("result", "")).lower()
 
 
+# Statuses in which a market no longer trades. A market can sit in "closed"
+# (or "determined") for a while before the result is published, so status
+# alone never proves an outcome.
+RESOLVED_MARKET_STATUSES = frozenset({"closed", "determined", "settled", "finalized"})
+
+
+def get_settlement_price(
+    market_status: Any,
+    market_result: Any,
+    side: str,
+) -> Optional[float]:
+    """
+    Return the settlement value (1.0 / 0.0) of ``side`` once a binary result exists.
+
+    Returns None while the market is still trading, or has stopped trading
+    but has not published a YES/NO result yet — callers must keep the
+    position open rather than book a settlement at a stale quote.
+    """
+    if str(market_status or "").strip().lower() not in RESOLVED_MARKET_STATUSES:
+        return None
+    result = str(market_result or "").strip().lower()
+    if result not in {"yes", "no"}:
+        return None
+    return 1.0 if result == str(side or "").strip().lower() else 0.0
+
+
 def get_market_expiration_ts(market_info: Dict[str, Any]) -> Optional[int]:
     """Return market expiration/close time as epoch seconds."""
     for field in (

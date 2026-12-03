@@ -264,11 +264,37 @@ def _infer_inclusive_endpoints(text: str) -> Optional[bool]:
     return None
 
 
+_TEMPERATURE_LOW_PATTERN = re.compile(
+    r"\b(low|lowest|minimum|min)\s+(?:temperature|temp)\b|\b(?:temperature|temp)\s+low\b"
+)
+_TEMPERATURE_HIGH_PATTERN = re.compile(
+    r"\b(high|highest|maximum|max)\s+(?:temperature|temp)\b|\b(?:temperature|temp)\s+high\b"
+)
+# Boilerplate in Kalshi's secondary rules names both extremes at once
+# ("...is the maximum/minimum temperature as reported by..."); it says nothing
+# about which one this market settles on.
+_TEMPERATURE_BOTH_PATTERN = re.compile(
+    r"\b(?:maximum|max|high|highest)\s*(?:/|or|and)\s*(?:minimum|min|low|lowest)\b"
+    r"|\b(?:minimum|min|low|lowest)\s*(?:/|or|and)\s*(?:maximum|max|high|highest)\b"
+)
+
+
 def _extract_temperature_kind(text: str) -> Optional[str]:
-    normalized = text.lower()
-    if re.search(r"\b(low|minimum|min)\s+(?:temperature|temp)\b|\b(?:temperature|temp)\s+low\b", normalized):
+    """
+    Which daily extreme a temperature market settles on, from its text.
+
+    The market question comes first in the text and the generic rules follow,
+    so the EARLIEST mention decides; a later mention of the other extreme (or
+    of both at once) must not flip a high-temperature market to low.
+    """
+    normalized = _TEMPERATURE_BOTH_PATTERN.sub(" ", text.lower())
+    low = _TEMPERATURE_LOW_PATTERN.search(normalized)
+    high = _TEMPERATURE_HIGH_PATTERN.search(normalized)
+    if low and high:
+        return "low" if low.start() < high.start() else "high"
+    if low:
         return "low"
-    if re.search(r"\b(high|maximum|max)\s+(?:temperature|temp)\b|\b(?:temperature|temp)\s+high\b", normalized):
+    if high:
         return "high"
     return None
 
@@ -799,11 +825,15 @@ class WeatherAdapter(TradingLoggerMixin):
                     break
 
         metric = first_interp.metric
-        kind = first_interp.temperature_kind or ""
+        # The series prefix (KXHIGH* / KXLOW*) is authoritative; market text is
+        # only a fallback for tickers outside the known series.
         series_hint = series_metric(anchor_ticker)
         if series_hint == "temperature_low":
-            kind = kind or "low"
-        kind = kind or "high"
+            kind = "low"
+        elif series_hint == "temperature_high":
+            kind = "high"
+        else:
+            kind = first_interp.temperature_kind or "high"
 
         base_signals: Dict[str, Any] = {
             "event_ticker": event_ticker,
@@ -952,6 +982,20 @@ class WeatherAdapter(TradingLoggerMixin):
             if getattr(station, "verified", True)
             else float(getattr(cfg, "unverified_station_extra_sigma_f", 1.5) or 1.5)
         )
+
+        # Two independent forecasts that disagree are evidence the day is harder
+        # to call than the ensemble spread alone suggests: widen the error bar
+        # by half the gap instead of trusting whichever source we anchored on.
+        if base_signals.get("metric") == "temperature" and nws_anchor is not None:
+            om_daily = base_signals["forecast"].get("open_meteo_daily") or {}
+            om_point = om_daily.get("low_f" if kind == "low" else "high_f")
+            if om_point is not None:
+                try:
+                    disagreement = abs(float(om_point) - float(nws_anchor))
+                except (TypeError, ValueError):
+                    disagreement = 0.0
+                sigma_extra += 0.5 * disagreement
+                base_signals["forecast"]["source_disagreement_f"] = round(disagreement, 2)
 
         base_signals["forecast"]["ensemble_member_count"] = len(members)
         base_signals["forecast"]["ensemble_models"] = ensemble.get("models")

@@ -23,6 +23,8 @@ from src.strategies.quick_flip_scalping import (
 )
 from src.utils.database import DatabaseManager, Position, TradeLog
 from src.utils.kalshi_normalization import (
+    RESOLVED_MARKET_STATUSES,
+    get_settlement_price,
     get_best_bid_price,
     get_market_result,
     get_market_series_ticker,
@@ -106,21 +108,41 @@ async def should_exit_position(
     current_no_price: float,
     market_status: str,
     market_result: str | None = None,
+    *,
+    current_yes_bid: Optional[float] = None,
+    current_no_bid: Optional[float] = None,
 ) -> tuple[bool, str, float]:
     """
     Determine if position should be exited based on smart exit strategies.
+
+    ``current_yes_price`` / ``current_no_price`` are marks (mids). Stops are
+    evaluated against the held side's best BID when the caller supplies it:
+    that is the price the position can actually be sold at, and an entry made
+    at the ask sits above the mid from the first tick. Callers that omit the
+    bids fall back to the mark.
 
     Returns:
         (should_exit, exit_reason, exit_price)
     """
     current_price = current_yes_price if position.side == "YES" else current_no_price
 
-    if market_status in {"closed", "settled", "finalized"}:
-        if market_result:
-            exit_price = 1.0 if str(market_result).upper() == position.side.upper() else 0.0
-        else:
-            exit_price = current_price
-        return True, "market_resolution", exit_price
+    if str(market_status or "").lower() in RESOLVED_MARKET_STATUSES:
+        settlement_price = get_settlement_price(market_status, market_result, position.side)
+        if settlement_price is None:
+            # Trading has stopped but no YES/NO result is published yet. Keep
+            # the position open: booking a "resolution" at the last quote
+            # would record a fee-free exit that never happened.
+            return False, "", current_price
+        return True, "market_resolution", settlement_price
+
+    side_bid = current_yes_bid if position.side == "YES" else current_no_bid
+    if side_bid is None:
+        stop_reference_price: Optional[float] = current_price
+    elif side_bid > 0:
+        stop_reference_price = float(side_bid)
+    else:
+        # No bid at all: nothing to sell into, so a stop cannot execute.
+        stop_reference_price = None
 
     # Heal exit levels persisted by the old inverted NO-side calculator so
     # legacy positions don't keep stopping out winners / "taking profit" on
@@ -134,13 +156,19 @@ async def should_exit_position(
         position.stop_loss_price = fixed_stop
         position.take_profit_price = fixed_tp
 
-    if position.stop_loss_price:
+    if position.stop_loss_price and stop_reference_price is not None:
         from src.utils.stop_loss_calculator import StopLossCalculator
+
+        # Legacy rows can carry a stop rounded onto the entry price; keep it
+        # at least one tick below so it needs a real adverse move to fire.
+        position.stop_loss_price = StopLossCalculator.clamp_stop_below_entry(
+            position.entry_price, position.stop_loss_price
+        )
 
         should_trigger = StopLossCalculator.is_stop_loss_triggered(
             position_side=position.side,
             entry_price=position.entry_price,
-            current_price=current_price,
+            current_price=stop_reference_price,
             stop_loss_price=position.stop_loss_price,
         )
 
@@ -151,7 +179,7 @@ async def should_exit_position(
                 quantity=position.quantity,
                 side=position.side,
             )
-            return True, f"stop_loss_triggered_pnl_{expected_pnl:.2f}", current_price
+            return True, f"stop_loss_triggered_pnl_{expected_pnl:.2f}", stop_reference_price
 
     if position.take_profit_price:
         # Side-symmetric: current_price is in the held side's price space, so
@@ -176,7 +204,7 @@ async def should_exit_position(
         if hours_held >= position.max_hold_hours:
             return True, "time_based", current_price
 
-    if not position.stop_loss_price:
+    if not position.stop_loss_price and stop_reference_price is not None:
         from src.utils.stop_loss_calculator import StopLossCalculator
 
         emergency_stop = StopLossCalculator.calculate_simple_stop_loss(
@@ -188,17 +216,21 @@ async def should_exit_position(
         emergency_triggered = StopLossCalculator.is_stop_loss_triggered(
             position_side=position.side,
             entry_price=position.entry_price,
-            current_price=current_price,
+            current_price=stop_reference_price,
             stop_loss_price=emergency_stop,
         )
 
         if emergency_triggered:
-            return True, "emergency_stop_loss_10pct", current_price
+            return True, "emergency_stop_loss_10pct", stop_reference_price
 
     return False, "", current_price
 
 
-async def calculate_dynamic_exit_levels(position: Position) -> dict:
+async def calculate_dynamic_exit_levels(
+    position: Position,
+    *,
+    current_bid: Optional[float] = None,
+) -> dict:
     """Calculate smart exit levels using the shared stop-loss calculator."""
     from src.utils.stop_loss_calculator import StopLossCalculator
 
@@ -208,6 +240,7 @@ async def calculate_dynamic_exit_levels(position: Position) -> dict:
         confidence=position.confidence or 0.7,
         market_volatility=0.2,
         time_to_expiry_days=30.0,
+        entry_bid=current_bid,
     )
 
 
@@ -283,6 +316,7 @@ async def run_tracking(
         )
 
         from src.jobs.execute import (
+            execute_live_position_exit,
             place_profit_taking_orders,
             place_stop_loss_orders,
             reconcile_simulated_exit_orders,
@@ -369,10 +403,16 @@ async def run_tracking(
                 current_no_price = get_mid_price(market_data, "NO")
                 market_status = get_market_status(market_data)
                 market_result = get_market_result(market_data)
+                current_yes_bid = get_best_bid_price(market_data, "YES")
+                current_no_bid = get_best_bid_price(market_data, "NO")
+                side_bid = current_yes_bid if position.side == "YES" else current_no_bid
 
                 if not position.stop_loss_price and not position.take_profit_price:
                     logger.info("Setting up exit strategy for position %s", position.market_id)
-                    exit_levels = await calculate_dynamic_exit_levels(position)
+                    exit_levels = await calculate_dynamic_exit_levels(
+                        position,
+                        current_bid=side_bid if side_bid > 0 else None,
+                    )
                     position.stop_loss_price = exit_levels["stop_loss_price"]
                     position.take_profit_price = exit_levels["take_profit_price"]
                     position.max_hold_hours = exit_levels["max_hold_hours"]
@@ -384,6 +424,8 @@ async def run_tracking(
                     current_no_price,
                     market_status,
                     market_result,
+                    current_yes_bid=current_yes_bid,
+                    current_no_bid=current_no_bid,
                 )
 
                 if should_exit:
@@ -391,19 +433,44 @@ async def run_tracking(
                         kalshi_client=kalshi_client,
                         market_info=market_data,
                     )
-                    if not live_mode and exit_reason != "market_resolution":
-                        resting_orders = await db_manager.get_simulated_orders(
-                            market_id=position.market_id,
-                            side=position.side,
-                            action="sell",
-                            status="resting",
+                    is_resolution = exit_reason == "market_resolution"
+                    if not is_resolution and side_bid <= 0:
+                        # Identical in paper and live: with no bid there is
+                        # nobody to sell to, so no exit can execute.
+                        logger.warning(
+                            "Exit %s triggered for %s but there is no bid to sell into; leaving the position open.",
+                            exit_reason,
+                            position.market_id,
                         )
-                        if resting_orders:
+                        continue
+                    if not live_mode and not is_resolution:
+                        resting_orders = [
+                            order
+                            for order in await db_manager.get_simulated_orders(
+                                market_id=position.market_id,
+                                side=position.side,
+                                action="sell",
+                                status="resting",
+                            )
+                            if order.position_id in (None, position.id)
+                        ]
+                        if resting_orders and exit_reason == "take_profit":
                             logger.debug(
                                 "Keeping paper position %s open because a simulated exit order is already resting.",
                                 position.market_id,
                             )
                             continue
+                        # A stop-loss or time exit outranks a resting
+                        # take-profit limit sitting above the market: cancel
+                        # it and exit now instead of waiting on it forever.
+                        for order in resting_orders:
+                            await db_manager.update_simulated_order(int(order.id), status="cancelled")
+                            logger.info(
+                                "Cancelled resting paper exit order for %s at $%.4f to execute %s.",
+                                position.market_id,
+                                float(order.price),
+                                exit_reason,
+                            )
 
                     logger.info(
                         "Exiting position %s due to %s. Entry: %.3f, Exit: %.3f",
@@ -413,7 +480,46 @@ async def run_tracking(
                         exit_price,
                     )
 
-                    if live_mode:
+                    if live_mode and not is_resolution:
+                        # A live exit is only real once Kalshi confirms the
+                        # sell filled. Send a marketable immediate-or-cancel
+                        # reduce-only sell at the bid and close the DB row
+                        # from the fill; otherwise the contracts are still
+                        # held and the position must stay open.
+                        live_exit = await execute_live_position_exit(
+                            position=position,
+                            limit_price=side_bid,
+                            exit_reason=exit_reason,
+                            db_manager=db_manager,
+                            kalshi_client=kalshi_client,
+                            market_info=market_data,
+                            shadow_mode=shadow_mode,
+                        )
+                        if float(live_exit.get("filled_quantity", 0.0)) <= 0:
+                            logger.warning(
+                                "Live exit for %s (%s) did not fill; position left open.",
+                                position.market_id,
+                                exit_reason,
+                            )
+                            continue
+
+                        exits_executed += 1
+                        if live_exit.get("positions_closed"):
+                            await _record_category_outcome(
+                                position,
+                                float(live_exit["net_pnl"]),
+                                db_path=getattr(db_manager, "db_path", None),
+                            )
+                        logger.info(
+                            "Live position for market %s sold %.2f contracts via %s at $%.4f. Net PnL: $%.2f%s",
+                            position.market_id,
+                            float(live_exit["filled_quantity"]),
+                            exit_reason,
+                            float(live_exit["exit_price"]),
+                            float(live_exit["net_pnl"]),
+                            "" if live_exit.get("positions_closed") else " (partial fill; remainder stays open)",
+                        )
+                    elif live_mode:
                         pnl_details = calculate_position_pnl(
                             entry_price=position.entry_price,
                             exit_price=exit_price,

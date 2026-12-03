@@ -20,11 +20,13 @@ from src.jobs.execute import record_simulated_position_exit
 from src.utils.database import DatabaseManager, Market, Position, SimulatedOrder
 from src.utils.kalshi_normalization import (
     build_limit_order_price_fields,
+    get_balance_dollars,
     get_best_ask_price,
     get_best_bid_price,
     get_market_result,
     get_market_series_ticker,
     get_market_status,
+    get_market_tick_size,
     get_mid_price,
 )
 from src.utils.logging_setup import get_trading_logger
@@ -86,11 +88,19 @@ class AdvancedMarketMaker:
         db_manager: DatabaseManager,
         kalshi_client: KalshiClient,
         xai_client: Any,
+        capital: Optional[float] = None,
     ):
         self.db_manager = db_manager
         self.kalshi_client = kalshi_client
         self.xai_client = xai_client
         self.logger = get_trading_logger("market_maker")
+        # Dollars this strategy may deploy. When None it is resolved lazily
+        # from the account balance times the market-making allocation (see
+        # ``_resolve_capital``). Sizes are derived from dollars, never from a
+        # raw contract count.
+        self.capital: Optional[float] = (
+            max(0.0, float(capital)) if capital is not None else None
+        )
 
         self.min_spread = getattr(settings.trading, "min_spread_for_making", 0.03)
         self.max_spread = getattr(settings.trading, "max_bid_ask_spread", 0.10)
@@ -103,6 +113,8 @@ class AdvancedMarketMaker:
         self.total_pnl = 0.0
 
         self.markets_traded = 0
+        # Paper buys that crossed the book at placement (taker fills).
+        self.paper_taker_entries_filled = 0
         self.total_volume = 0.0
         self.win_rate = 0.0
 
@@ -200,13 +212,23 @@ class AdvancedMarketMaker:
         order: LimitOrder,
         *,
         fee_metadata: FeeMetadata,
+        fill_price: Optional[float] = None,
+        maker: bool = True,
     ) -> Dict[str, float]:
-        """Convert a filled maker entry order into a paper position plus paired exit order."""
+        """Convert a filled entry order into a paper position plus paired exit order.
+
+        A resting bid that the market trades down into is a maker fill at the
+        order price. An order that would cross the book at placement is a
+        taker fill: pass ``fill_price`` (the ask) and ``maker=False`` so the
+        position is booked at the executable price with the taker fee.
+        """
         filled_at = datetime.now()
+        if fill_price is not None and fill_price > 0:
+            order.price = float(fill_price)
         entry_cost = calculate_entry_cost(
             price=order.price,
             quantity=order.quantity,
-            maker=True,
+            maker=maker,
             fee_type=fee_metadata.fee_type,
             fee_multiplier=fee_metadata.fee_multiplier,
             fee_waiver_expiration_time=fee_metadata.fee_waiver_expiration_time,
@@ -222,7 +244,7 @@ class AdvancedMarketMaker:
             contracts_cost=entry_cost["contracts_cost"],
             entry_order_id=order.order_id,
             rationale=(
-                f"PAPER MARKET MAKING MAKER ENTRY @ ${order.price:.4f}"
+                f"PAPER MARKET MAKING {'MAKER' if maker else 'TAKER'} ENTRY @ ${order.price:.4f}"
                 f" target=${float(order.target_price or order.price):.4f}"
             ),
             live=False,
@@ -338,16 +360,17 @@ class AdvancedMarketMaker:
     def _market_settlement_exit_price(
         market_info: Dict[str, object],
         side: str,
-    ) -> float:
-        """Return settlement exit price for a paper order in a closed market."""
-        market_result = get_market_result(market_info)
-        if market_result:
-            return 1.0 if str(market_result).upper() == str(side).upper() else 0.0
+    ) -> Optional[float]:
+        """Return settlement exit price for a paper order in a closed market.
 
-        fallback_price = get_best_bid_price(market_info, side)
-        if fallback_price <= 0:
-            return 0.0
-        return fallback_price
+        Returns None while the market is closed but has no yes/no result yet:
+        there is nothing to book until the exchange publishes the outcome
+        (booking the bid, or 0.00 for an empty book, was fictitious P&L).
+        """
+        market_result = str(get_market_result(market_info) or "").strip().lower()
+        if market_result not in {"yes", "no"}:
+            return None
+        return 1.0 if market_result == str(side).lower() else 0.0
 
     async def reconcile_persisted_paper_orders(self) -> Dict[str, float]:
         """Simulate fills for resting paper market-making orders using live quotes."""
@@ -391,6 +414,10 @@ class AdvancedMarketMaker:
                         market_info,
                         order.side,
                     )
+                    if exit_price is None:
+                        # Closed but undetermined: leave the position (and
+                        # its exit order) open until the result is published.
+                        continue
                     exit_result = await record_simulated_position_exit(
                         position=position,
                         exit_price=exit_price,
@@ -495,6 +522,10 @@ class AdvancedMarketMaker:
                         current_no_price,
                         ai_prob,
                         ai_confidence,
+                        yes_ask=get_best_ask_price(market_info, "YES"),
+                        no_ask=get_best_ask_price(market_info, "NO"),
+                        tick_size=get_market_tick_size(market_info, current_yes_price),
+                        capital=await self._resolve_capital(),
                     )
                     if opportunity and opportunity.total_expected_profit > 0:
                         opportunities.append(opportunity)
@@ -521,9 +552,16 @@ class AdvancedMarketMaker:
         no_price: float,
         ai_prob: float,
         ai_confidence: float,
+        *,
+        yes_ask: Optional[float] = None,
+        no_ask: Optional[float] = None,
+        tick_size: float = 0.01,
+        capital: Optional[float] = None,
     ) -> Optional[MarketMakingOpportunity]:
         """Calculate optimal market-making prices and expected profits."""
         try:
+            if not tick_size or tick_size <= 0:
+                tick_size = 0.01
             yes_edge = ai_prob - yes_price
             no_edge = (1 - ai_prob) - no_price
             volatility = self._estimate_volatility(yes_price, market)
@@ -546,10 +584,24 @@ class AdvancedMarketMaker:
                 optimal_no_bid = no_price + (adjusted_spread / 2)
                 optimal_no_ask = no_price + adjusted_spread
 
+            # A market-making bid must REST. The edge-side bid above is priced
+            # at mid + spread/2, i.e. through the ask; never quote a bid at or
+            # above (best ask - one tick). When the ask is unknown fall back
+            # to one tick under the mid (the ask is never below the mid).
+            optimal_yes_bid = self._clamp_bid_below_ask(
+                optimal_yes_bid, best_ask=yes_ask, mid_price=yes_price, tick_size=tick_size
+            )
+            optimal_no_bid = self._clamp_bid_below_ask(
+                optimal_no_bid, best_ask=no_ask, mid_price=no_price, tick_size=tick_size
+            )
+
             optimal_yes_bid = max(0.01, min(0.99, optimal_yes_bid))
             optimal_yes_ask = max(0.01, min(0.99, optimal_yes_ask))
             optimal_no_bid = max(0.01, min(0.99, optimal_no_bid))
             optimal_no_ask = max(0.01, min(0.99, optimal_no_ask))
+            # The paired exit must sit above its entry.
+            optimal_yes_ask = min(0.99, max(optimal_yes_ask, optimal_yes_bid + tick_size))
+            optimal_no_ask = min(0.99, max(optimal_no_ask, optimal_no_bid + tick_size))
 
             yes_spread_profit = (optimal_yes_ask - optimal_yes_bid) * ai_confidence
             no_spread_profit = (optimal_no_ask - optimal_no_bid) * ai_confidence
@@ -560,6 +612,9 @@ class AdvancedMarketMaker:
                 no_edge,
                 volatility,
                 ai_confidence,
+                yes_price=optimal_yes_bid,
+                no_price=optimal_no_bid,
+                capital=capital,
             )
 
             return MarketMakingOpportunity(
@@ -607,30 +662,73 @@ class AdvancedMarketMaker:
         no_edge: float,
         volatility: float,
         confidence: float,
+        *,
+        yes_price: Optional[float] = None,
+        no_price: Optional[float] = None,
+        capital: Optional[float] = None,
     ) -> Tuple[int, int]:
-        """Calculate optimal position sizes using Kelly-style sizing."""
+        """Return (yes_contracts, no_contracts) sized from DOLLARS.
+
+        contracts = per-market capital * fraction / order price, where the
+        per-market capital is the strategy's real dollar allocation split
+        across ``max_concurrent_markets``. (The old code multiplied a Kelly
+        fraction by a non-existent ``settings.trading.max_position_size``
+        default of 1000 and used the result as a raw CONTRACT count.) A side
+        that cannot afford one contract gets 0 and is not quoted.
+        """
         del volatility
         try:
-            available_capital = getattr(settings.trading, "max_position_size", 1000)
+            if capital is None:
+                capital = self.capital
+            capital = max(0.0, float(capital or 0.0))
+            max_markets = max(1, int(getattr(settings.trading, "max_concurrent_markets", 10) or 1))
+            per_market_capital = capital / max_markets
 
-            if yes_edge > 0:
-                win_prob = 0.5 + (yes_edge * confidence)
-                kelly_yes = max(0, min(0.25, (win_prob - 0.5) / 0.5))
-                yes_size = int(available_capital * kelly_yes)
-            else:
-                yes_size = int(available_capital * 0.05)
+            def _contracts(edge: float, price: Optional[float]) -> int:
+                if price is None or price <= 0 or price >= 1 or per_market_capital <= 0:
+                    return 0
+                if edge > 0:
+                    win_prob = 0.5 + (edge * confidence)
+                    fraction = max(0.0, min(0.25, (win_prob - 0.5) / 0.5))
+                else:
+                    fraction = 0.05
+                return max(0, int((per_market_capital * fraction) / price))
 
-            if no_edge > 0:
-                win_prob = 0.5 + (no_edge * confidence)
-                kelly_no = max(0, min(0.25, (win_prob - 0.5) / 0.5))
-                no_size = int(available_capital * kelly_no)
-            else:
-                no_size = int(available_capital * 0.05)
-
-            return max(10, yes_size), max(10, no_size)
+            return _contracts(yes_edge, yes_price), _contracts(no_edge, no_price)
         except Exception as e:
             self.logger.error(f"Error calculating sizes: {e}")
-            return 50, 50
+            return 0, 0
+
+    @staticmethod
+    def _clamp_bid_below_ask(
+        bid: float,
+        *,
+        best_ask: Optional[float],
+        mid_price: float,
+        tick_size: float,
+    ) -> float:
+        """Never quote a bid at or above (best ask - one tick)."""
+        if best_ask is not None and 0 < best_ask <= 1:
+            ceiling = best_ask - tick_size
+        else:
+            ceiling = mid_price - tick_size
+        ceiling = round(ceiling, 6)
+        return min(bid, ceiling) if ceiling > 0 else min(bid, tick_size)
+
+    async def _resolve_capital(self) -> float:
+        """Dollars available to this strategy (explicit, else balance * allocation)."""
+        if self.capital is not None:
+            return self.capital
+        try:
+            balance_response = await self.kalshi_client.get_balance()
+            balance = float(get_balance_dollars(balance_response) or 0.0)
+            allocation = float(getattr(settings.trading, "market_making_allocation", 0.0) or 0.0)
+            self.capital = max(0.0, balance * allocation)
+        except Exception as exc:
+            # Fail closed: without a known dollar budget nothing is quoted.
+            self.logger.warning(f"Could not resolve market-making capital: {exc}")
+            return 0.0
+        return self.capital
 
     async def execute_market_making_strategy(
         self,
@@ -655,6 +753,7 @@ class AdvancedMarketMaker:
 
         max_markets = getattr(settings.trading, "max_concurrent_markets", 10)
         top_opportunities = opportunities[:max_markets]
+        taker_fills_before = self.paper_taker_entries_filled
 
         for opportunity in top_opportunities:
             try:
@@ -674,6 +773,8 @@ class AdvancedMarketMaker:
             except Exception as e:
                 self.logger.error(f"Error executing market making for {opportunity.market_id}: {e}")
                 continue
+
+        results["paper_entries_filled"] += self.paper_taker_entries_filled - taker_fills_before
 
         if not getattr(settings.trading, "live_trading_enabled", False):
             reconciliation = await self.reconcile_persisted_paper_orders()
@@ -708,6 +809,10 @@ class AdvancedMarketMaker:
 
         placed_orders = 0
         for order in orders:
+            if int(order.quantity or 0) < 1:
+                # Dollar budget cannot afford one contract on this side.
+                order.status = "cancelled"
+                continue
             if await self._place_limit_order(order):
                 placed_orders += 1
 
@@ -773,6 +878,27 @@ class AdvancedMarketMaker:
                 f"sim_{order.action}_{order.market_id}_{order.side}_{int(datetime.now().timestamp())}"
             )
             await self._persist_paper_order(order)
+
+            # A buy priced at/through the ask does not rest: it executes
+            # immediately as a TAKER at the ask. Book it that way instead of
+            # letting the reconciler treat it as a maker fill at the order
+            # price with the maker fee.
+            if order.action == "buy":
+                crossing = await self._paper_crossing_quote(order)
+                if crossing is not None:
+                    best_ask, fee_metadata = crossing
+                    await self._fill_paper_entry_order(
+                        order,
+                        fee_metadata=fee_metadata,
+                        fill_price=best_ask,
+                        maker=False,
+                    )
+                    self.paper_taker_entries_filled += 1
+                    self.logger.info(
+                        f"SIMULATED crossing order filled as taker: BUY {order.side} {order.quantity} "
+                        f"at ask ${best_ask:.4f} for market {order.market_id}"
+                    )
+                    return True
             self.logger.info(
                 f"SIMULATED limit order placed: {order.action.upper()} {order.side} {order.quantity} "
                 f"at ${order.price:.4f} for market {order.market_id}"
@@ -782,6 +908,24 @@ class AdvancedMarketMaker:
             self.logger.error(f"Error placing limit order: {e}")
             order.status = "failed"
             return False
+
+    async def _paper_crossing_quote(
+        self,
+        order: LimitOrder,
+    ) -> Optional[Tuple[float, FeeMetadata]]:
+        """Return (best_ask, fee metadata) when a paper buy would cross the book now."""
+        try:
+            market_data = await self.kalshi_client.get_market(order.market_id)
+            market_info = market_data.get("market", {}) if isinstance(market_data, dict) else {}
+            if not market_info:
+                return None
+            best_ask = get_best_ask_price(market_info, order.side)
+            if not (0 < best_ask < 1) or best_ask > order.price + 1e-9:
+                return None
+            return best_ask, await self._resolve_fee_metadata(market_info)
+        except Exception as exc:
+            self.logger.debug(f"Could not check crossing for {order.market_id}: {exc}")
+            return None
 
     async def _get_ai_analysis(self, market: Market) -> Optional[Dict]:
         """Get AI analysis for market-making edge calculation."""

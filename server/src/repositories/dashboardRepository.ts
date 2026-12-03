@@ -7,6 +7,7 @@ import type {
   ExecutionSafetyRejectionRow,
   LiveTradeDecisionFeedbackRecord,
   LiveTradeDecisionFeedbackValue,
+  LiveTradeDecisionGateSnapshot,
   LiveTradeDecisionRecord,
   LiveTradeRuntimeStateRecord,
   MarketContextLinkRow,
@@ -30,6 +31,14 @@ import { getDb } from "../db.js";
 import { isoNow, parseJson } from "../utils/helpers.js";
 
 const db = getDb();
+
+// The Python bot writes naive LOCAL timestamps (datetime.now().isoformat())
+// while Node writes UTC with a Z/offset suffix. SQLite treats a naive string as
+// UTC, which skews every "last 24h" window by the local UTC offset. Convert
+// naive values from local time to UTC; leave offset-qualified values alone.
+function tsJulian(column: string): string {
+  return `julianday(${column}, CASE WHEN ${column} GLOB '*Z' OR ${column} GLOB '*[+-][0-9][0-9]:[0-9][0-9]' THEN '+0 seconds' ELSE 'utc' END)`;
+}
 const SQLITE_METADATA_RETRY_DELAY_MS = 50;
 const SQLITE_TRANSIENT_ERROR_CODES = new Set([14, 1802, 5898]);
 
@@ -236,6 +245,101 @@ function toLiveTradeDecisionFeedbackValue(value: unknown): LiveTradeDecisionFeed
   return null;
 }
 
+function hasGateSnapshotFields(value: Record<string, unknown> | null): value is Record<string, unknown> {
+  if (!value) {
+    return false;
+  }
+
+  return [
+    "fair_yes_probability",
+    "fairYesProbability",
+    "market_yes_prior",
+    "marketYesPrior",
+    "net_edge",
+    "netEdge",
+    "effective_min_net_edge",
+    "effectiveMinNetEdge"
+  ].some((key) => value[key] !== undefined && value[key] !== null);
+}
+
+function normalizeGateSnapshot(payload: Record<string, unknown> | null): LiveTradeDecisionGateSnapshot | null {
+  const nestedGate =
+    toJsonObject(payload?.gate_snapshot) ?? toJsonObject(payload?.gateSnapshot);
+  const gateSource = nestedGate ?? (hasGateSnapshotFields(payload) ? payload : null);
+
+  if (!gateSource) {
+    return null;
+  }
+
+  return {
+    fairYesProbability: toNullableNumber(
+      firstValue([gateSource], [["fair_yes_probability"], ["fairYesProbability"]])
+    ),
+    metaAdjustedFairYesProbability: toNullableNumber(
+      firstValue([gateSource], [
+        ["meta_adjusted_fair_yes_probability"],
+        ["metaAdjustedFairYesProbability"]
+      ])
+    ),
+    marketYesMidpoint: toNullableNumber(
+      firstValue([gateSource], [["market_yes_midpoint"], ["marketYesMidpoint"]])
+    ),
+    marketYesPrior: toNullableNumber(
+      firstValue([gateSource], [["market_yes_prior"], ["marketYesPrior"]])
+    ),
+    marketPriorSegment: toNullableText(
+      firstValue([gateSource], [["market_prior_segment"], ["marketPriorSegment"]])
+    ),
+    shrunkYesProbability: toNullableNumber(
+      firstValue([gateSource], [["shrunk_yes_probability"], ["shrunkYesProbability"]])
+    ),
+    blendedYesProbability: toNullableNumber(
+      firstValue([gateSource], [["blended_yes_probability"], ["blendedYesProbability"]])
+    ),
+    winProbability: toNullableNumber(
+      firstValue([gateSource], [["win_probability"], ["winProbability"]])
+    ),
+    netEdge: toNullableNumber(firstValue([gateSource], [["net_edge"], ["netEdge"]])),
+    grossEdge: toNullableNumber(firstValue([gateSource], [["gross_edge"], ["grossEdge"]])),
+    feesPerContract: toNullableNumber(
+      firstValue([gateSource], [["fees_per_contract"], ["feesPerContract"]])
+    ),
+    expectsMakerEntry: toNullableBoolean(
+      firstValue([gateSource], [["expects_maker_entry"], ["expectsMakerEntry"]])
+    ),
+    spreadCents: toNullableNumber(
+      firstValue([gateSource], [["spread_cents"], ["spreadCents"]])
+    ),
+    topDepthContracts: toNullableNumber(
+      firstValue([gateSource], [["top_depth_contracts"], ["topDepthContracts"]])
+    ),
+    disagreement: toNullableNumber(
+      firstValue([gateSource], [["disagreement"], ["fair_yes_disagreement"], ["fairYesDisagreement"]])
+    ),
+    disagreementEdgePadding: toNullableNumber(
+      firstValue([gateSource], [
+        ["disagreement_edge_padding"],
+        ["disagreementEdgePadding"]
+      ])
+    ),
+    minNetEdgeMultiplier: toNullableNumber(
+      firstValue([gateSource], [["min_net_edge_multiplier"], ["minNetEdgeMultiplier"]])
+    ),
+    effectiveMinNetEdge: toNullableNumber(
+      firstValue([gateSource], [["effective_min_net_edge"], ["effectiveMinNetEdge"]])
+    ),
+    weatherModel: toJsonObject(
+      firstValue([gateSource], [["weather_model"], ["weatherModel"]])
+    ),
+    sportsModel: toJsonObject(
+      firstValue([gateSource], [["sports_model"], ["sportsModel"]])
+    ),
+    crossMarketModel: toJsonObject(
+      firstValue([gateSource], [["cross_market_model"], ["crossMarketModel"]])
+    )
+  };
+}
+
 function normalizeLiveTradeDecision(row: SqlRow): LiveTradeDecisionRecord {
   const payload = [
     "payload_json",
@@ -373,7 +477,13 @@ function normalizeLiveTradeDecision(row: SqlRow): LiveTradeDecisionRecord {
     payload,
     metrics: {
       limitPrice: toNullableNumber(
-        firstValue(sources, [["limit_price"], ["price"], ["decision", "limit_price"], ["trade", "limit_price"]])
+        firstValue(sources, [
+          ["limit_price"],
+          ["entry_price"],
+          ["price"],
+          ["decision", "limit_price"],
+          ["trade", "limit_price"]
+        ])
       ),
       yesPrice: toNullableNumber(
         firstValue(sources, [["yes_price"], ["yesPrice"], ["market", "yes_price"], ["market", "yesPrice"]])
@@ -402,6 +512,7 @@ function normalizeLiveTradeDecision(row: SqlRow): LiveTradeDecisionRecord {
         firstValue(sources, [["cost_usd"], ["estimated_cost_usd"], ["decision", "cost_usd"], ["trade", "cost_usd"]])
       )
     },
+    gateSnapshot: normalizeGateSnapshot(payload),
     feedback: null
   };
 }
@@ -703,7 +814,7 @@ function getTableSpendSummary(options: {
           COALESCE(
             SUM(
               CASE
-                WHEN julianday(${options.timeField}) >= julianday('now', '-1 day')
+                WHEN ${tsJulian(options.timeField)} >= julianday('now', '-1 day')
                 THEN COALESCE(${costField}, 0)
                 ELSE 0
               END
@@ -713,7 +824,7 @@ function getTableSpendSummary(options: {
           COALESCE(
             SUM(
               CASE
-                WHEN julianday(${options.timeField}) >= julianday('now', '-7 day')
+                WHEN ${tsJulian(options.timeField)} >= julianday('now', '-7 day')
                 THEN COALESCE(${costField}, 0)
                 ELSE 0
               END
@@ -883,14 +994,14 @@ function getOrderTableSnapshot(
   const hasFilledAtColumn = columnExists(tableName, "filled_at");
   const restingPredicate = hasStatusColumn ? "status = 'resting'" : "0";
   const recentPlacedPredicate = hasPlacedAtColumn
-    ? `julianday(placed_at) >= julianday('now', ?)`
+    ? `${tsJulian("placed_at")} >= julianday('now', ?)`
     : "0";
   const recentFilledPredicate = hasFilledAtColumn
-    ? `filled_at IS NOT NULL AND julianday(filled_at) >= julianday('now', ?)`
+    ? `filled_at IS NOT NULL AND ${tsJulian("filled_at")} >= julianday('now', ?)`
     : "0";
   const staleRestingPredicate =
     hasPlacedAtColumn && hasStatusColumn
-      ? `status = 'resting' AND julianday(placed_at) < julianday('now', ?)`
+      ? `status = 'resting' AND ${tsJulian("placed_at")} < julianday('now', ?)`
       : "0";
   const intervalValue = `-${trailingHours} hours`;
   const queryParams: string[] = [];
@@ -1223,6 +1334,8 @@ function updateMarketPositionFlags(marketIds: string[]): void {
   }
 }
 
+// market_snapshots / market_outcomes / market_prior_models /
+// settlement_calibration are the ML training archive and are never cleared here.
 const ALL_DATA_RESET_TABLES = [
   "analysis_requests",
   "analysis_reports",
@@ -1236,13 +1349,25 @@ const ALL_DATA_RESET_TABLES = [
   "live_trade_runtime_state",
   "market_context_links",
   "market_analyses",
-  "market_snapshots",
   "positions",
   "shadow_orders",
   "simulated_orders",
   "strategy_halts",
   "trade_logs"
 ] as const;
+
+export function countOpenLivePositions(): number {
+  if (!tableExists("positions") || !columnExists("positions", "live")) {
+    return 0;
+  }
+
+  const statusPredicate = columnExists("positions", "status") ? "AND status = 'open'" : "";
+  return Number(
+    db
+      .prepare(`SELECT COUNT(*) AS count FROM positions WHERE COALESCE(live, 0) = 1 ${statusPredicate}`)
+      .get()?.count ?? 0
+  );
+}
 
 function getTableRowsDeleted(tableName: string): number {
   if (!tableExists(tableName)) {
@@ -1503,8 +1628,8 @@ export function getQuickFlipMetrics(): QuickFlipMetrics {
   if (tableExists("trade_logs")) {
     const quickFlipPredicate = buildQuickFlipPredicate("trade_logs");
     const hasExitTimestamp = columnExists("trade_logs", "exit_timestamp");
-    const closed24hPredicate = hasExitTimestamp ? "julianday(exit_timestamp) >= julianday('now', ?)" : "0";
-    const closed7dPredicate = hasExitTimestamp ? "julianday(exit_timestamp) >= julianday('now', ?)" : "0";
+    const closed24hPredicate = hasExitTimestamp ? `${tsJulian("exit_timestamp")} >= julianday('now', ?)` : "0";
+    const closed7dPredicate = hasExitTimestamp ? `${tsJulian("exit_timestamp")} >= julianday('now', ?)` : "0";
     const latestTradeAtExpression = hasExitTimestamp ? "MAX(exit_timestamp)" : "NULL";
     const queryParams = hasExitTimestamp
       ? ["-1 day", "-1 day", "-7 day", "-7 day"]
@@ -1562,11 +1687,11 @@ export function getQuickFlipMetrics(): QuickFlipMetrics {
     const restingPredicate = hasStatus ? "status = 'resting'" : "0";
     const filled24hPredicate =
       hasStatus && hasFilledAt
-        ? "status = 'filled' AND filled_at IS NOT NULL AND julianday(filled_at) >= julianday('now', ?)"
+        ? `status = 'filled' AND filled_at IS NOT NULL AND ${tsJulian("filled_at")} >= julianday('now', ?)`
         : "0";
     const cancelled24hPredicate =
       hasStatus && hasPlacedAt
-        ? "status = 'cancelled' AND julianday(placed_at) >= julianday('now', ?)"
+        ? `status = 'cancelled' AND ${tsJulian("placed_at")} >= julianday('now', ?)`
         : "0";
     const latestOrderAtExpression = hasPlacedAt ? "MAX(placed_at)" : "NULL";
     const queryParams = [
@@ -1613,7 +1738,7 @@ export function getDailyAiCost(): number {
       `
         SELECT total_ai_cost
         FROM daily_cost_tracking
-        WHERE date = date('now')
+        WHERE date = date('now', 'localtime')
         LIMIT 1
       `
     )
@@ -1706,10 +1831,10 @@ export function getPortfolioStrategyPnlBreakdown(): PortfolioStrategyPnlBreakdow
                 SELECT
                   COALESCE(NULLIF(TRIM(strategy), ''), 'unattributed') AS strategy,
                   COUNT(*) AS total_trades,
-                  COALESCE(SUM(CASE WHEN live = 0 THEN 1 ELSE 0 END), 0) AS paper_trades,
-                  COALESCE(SUM(CASE WHEN live = 1 THEN 1 ELSE 0 END), 0) AS live_trades,
-                  COALESCE(SUM(CASE WHEN live = 0 THEN pnl ELSE 0 END), 0) AS paper_pnl,
-                  COALESCE(SUM(CASE WHEN live = 1 THEN pnl ELSE 0 END), 0) AS live_pnl,
+                  COALESCE(SUM(CASE WHEN COALESCE(live, 0) = 0 THEN 1 ELSE 0 END), 0) AS paper_trades,
+                  COALESCE(SUM(CASE WHEN COALESCE(live, 0) = 1 THEN 1 ELSE 0 END), 0) AS live_trades,
+                  COALESCE(SUM(CASE WHEN COALESCE(live, 0) = 0 THEN pnl ELSE 0 END), 0) AS paper_pnl,
+                  COALESCE(SUM(CASE WHEN COALESCE(live, 0) = 1 THEN pnl ELSE 0 END), 0) AS live_pnl,
                   COALESCE(SUM(pnl), 0) AS realized_pnl
                 FROM trade_logs
                 GROUP BY 1
@@ -1814,10 +1939,10 @@ export function getPortfolioOpenModeSummary(): {
       hasLiveColumn
         ? `
             SELECT
-              COALESCE(SUM(CASE WHEN live = 0 THEN 1 ELSE 0 END), 0) AS paper_positions,
-              COALESCE(SUM(CASE WHEN live = 1 THEN 1 ELSE 0 END), 0) AS live_positions,
-              COALESCE(SUM(CASE WHEN live = 0 THEN entry_price * quantity ELSE 0 END), 0) AS paper_exposure,
-              COALESCE(SUM(CASE WHEN live = 1 THEN entry_price * quantity ELSE 0 END), 0) AS live_exposure
+              COALESCE(SUM(CASE WHEN COALESCE(live, 0) = 0 THEN 1 ELSE 0 END), 0) AS paper_positions,
+              COALESCE(SUM(CASE WHEN COALESCE(live, 0) = 1 THEN 1 ELSE 0 END), 0) AS live_positions,
+              COALESCE(SUM(CASE WHEN COALESCE(live, 0) = 0 THEN entry_price * quantity ELSE 0 END), 0) AS paper_exposure,
+              COALESCE(SUM(CASE WHEN COALESCE(live, 0) = 1 THEN entry_price * quantity ELSE 0 END), 0) AS live_exposure
             FROM positions
             ${whereClause}
           `
@@ -1858,12 +1983,12 @@ export function getPortfolioTradeDivergenceRollup(label: "24h" | "7d"): Portfoli
       hasLiveColumn
         ? `
             SELECT
-              COALESCE(SUM(CASE WHEN live = 0 THEN 1 ELSE 0 END), 0) AS paper_trades,
-              COALESCE(SUM(CASE WHEN live = 1 THEN 1 ELSE 0 END), 0) AS live_trades,
-              COALESCE(SUM(CASE WHEN live = 0 THEN pnl ELSE 0 END), 0) AS paper_pnl,
-              COALESCE(SUM(CASE WHEN live = 1 THEN pnl ELSE 0 END), 0) AS live_pnl
+              COALESCE(SUM(CASE WHEN COALESCE(live, 0) = 0 THEN 1 ELSE 0 END), 0) AS paper_trades,
+              COALESCE(SUM(CASE WHEN COALESCE(live, 0) = 1 THEN 1 ELSE 0 END), 0) AS live_trades,
+              COALESCE(SUM(CASE WHEN COALESCE(live, 0) = 0 THEN pnl ELSE 0 END), 0) AS paper_pnl,
+              COALESCE(SUM(CASE WHEN COALESCE(live, 0) = 1 THEN pnl ELSE 0 END), 0) AS live_pnl
             FROM trade_logs
-            WHERE julianday(exit_timestamp) >= julianday('now', ?)
+            WHERE ${tsJulian("exit_timestamp")} >= julianday('now', ?)
           `
         : `
             SELECT
@@ -1872,7 +1997,7 @@ export function getPortfolioTradeDivergenceRollup(label: "24h" | "7d"): Portfoli
               COALESCE(SUM(pnl), 0) AS paper_pnl,
               0 AS live_pnl
             FROM trade_logs
-            WHERE julianday(exit_timestamp) >= julianday('now', ?)
+            WHERE ${tsJulian("exit_timestamp")} >= julianday('now', ?)
           `
     )
     .get(interval) as
@@ -1939,19 +2064,19 @@ export function getPortfolioOrderDriftMetrics(trailingHours = 24): PortfolioOrde
   }
 
   const hasLiveColumn = columnExists("simulated_orders", "live");
-  const liveExpression = hasLiveColumn ? "live" : "0";
+  const liveExpression = hasLiveColumn ? "COALESCE(live, 0)" : "0";
   const hasStatusColumn = columnExists("simulated_orders", "status");
   const hasPlacedAtColumn = columnExists("simulated_orders", "placed_at");
   const hasFilledAtColumn = columnExists("simulated_orders", "filled_at");
   const restingPredicate = hasStatusColumn ? "status = 'resting'" : "0";
   const recentPlacedPredicate = hasPlacedAtColumn
-    ? `julianday(placed_at) >= julianday('now', ?)`
+    ? `${tsJulian("placed_at")} >= julianday('now', ?)`
     : "0";
   const recentFilledPredicate = hasFilledAtColumn
-    ? `filled_at IS NOT NULL AND julianday(filled_at) >= julianday('now', ?)`
+    ? `filled_at IS NOT NULL AND ${tsJulian("filled_at")} >= julianday('now', ?)`
     : "0";
   const staleRestingPredicate = hasPlacedAtColumn && hasStatusColumn
-    ? `status = 'resting' AND julianday(placed_at) < julianday('now', ?)`
+    ? `status = 'resting' AND ${tsJulian("placed_at")} < julianday('now', ?)`
     : "0";
   const intervalValue = `-${trailingHours} hours`;
   const queryParams: string[] = [];
@@ -2032,7 +2157,7 @@ export function getPortfolioFeeDriftMetrics(trailingHours = 168): PortfolioFeeDr
   const intervalValue = `-${trailingHours} hours`;
   const queryParams = hasRecordedAtColumn ? [intervalValue] : [];
   const whereClause = hasRecordedAtColumn
-    ? "WHERE julianday(recorded_at) >= julianday('now', ?)"
+    ? `WHERE ${tsJulian("recorded_at")} >= julianday('now', ?)`
     : "";
   const latestRecordedAtExpression = hasRecordedAtColumn
     ? "MAX(recorded_at) AS latest_recorded_at"
@@ -2120,25 +2245,25 @@ export function getPortfolioCodexQuotaSummary(): PortfolioCodexQuotaSummary {
             ${tokensValue()} AS lifetime_tokens,
             MAX(timestamp) AS lifetime_latest_at,
             COALESCE(
-              SUM(CASE WHEN julianday(timestamp) >= julianday('now', '-1 day') THEN 1 ELSE 0 END),
+              SUM(CASE WHEN ${tsJulian("timestamp")} >= julianday('now', '-1 day') THEN 1 ELSE 0 END),
               0
             ) AS count_24h,
-            ${tokensValue("julianday(timestamp) >= julianday('now', '-1 day')")} AS tokens_24h,
+            ${tokensValue(`${tsJulian("timestamp")} >= julianday('now', '-1 day')`)} AS tokens_24h,
             MAX(
               CASE
-                WHEN julianday(timestamp) >= julianday('now', '-1 day')
+                WHEN ${tsJulian("timestamp")} >= julianday('now', '-1 day')
                 THEN timestamp
                 ELSE NULL
               END
             ) AS latest_24h_at,
             COALESCE(
-              SUM(CASE WHEN julianday(timestamp) >= julianday('now', '-7 day') THEN 1 ELSE 0 END),
+              SUM(CASE WHEN ${tsJulian("timestamp")} >= julianday('now', '-7 day') THEN 1 ELSE 0 END),
               0
             ) AS count_7d,
-            ${tokensValue("julianday(timestamp) >= julianday('now', '-7 day')")} AS tokens_7d,
+            ${tokensValue(`${tsJulian("timestamp")} >= julianday('now', '-7 day')`)} AS tokens_7d,
             MAX(
               CASE
-                WHEN julianday(timestamp) >= julianday('now', '-7 day')
+                WHEN ${tsJulian("timestamp")} >= julianday('now', '-7 day')
                 THEN timestamp
                 ELSE NULL
               END
@@ -2243,7 +2368,8 @@ export function getPortfolioCodexQuotaSummary(): PortfolioCodexQuotaSummary {
             ${tokensResetAtExpr} AS tokens_reset_at
           FROM codex_quota_tracking
           WHERE LOWER(TRIM(COALESCE(provider, 'codex'))) = 'codex'
-          ORDER BY julianday(recorded_at) DESC, id DESC
+            AND ${tsJulian("recorded_at")} >= julianday('now', '-1 day')
+          ORDER BY ${tsJulian("recorded_at")} DESC, id DESC
           LIMIT 1
         `
       )
@@ -2365,25 +2491,25 @@ export function getPortfolioCodexQuotaSummaryLegacy(): PortfolioCodexQuotaSummar
           ${tokensValue()} AS lifetime_tokens,
           MAX(timestamp) AS lifetime_latest_at,
           COALESCE(
-            SUM(CASE WHEN julianday(timestamp) >= julianday('now', '-1 day') THEN 1 ELSE 0 END),
+            SUM(CASE WHEN ${tsJulian("timestamp")} >= julianday('now', '-1 day') THEN 1 ELSE 0 END),
             0
           ) AS count_24h,
-          ${tokensValue("julianday(timestamp) >= julianday('now', '-1 day')")} AS tokens_24h,
+          ${tokensValue(`${tsJulian("timestamp")} >= julianday('now', '-1 day')`)} AS tokens_24h,
           MAX(
             CASE
-              WHEN julianday(timestamp) >= julianday('now', '-1 day')
+              WHEN ${tsJulian("timestamp")} >= julianday('now', '-1 day')
               THEN timestamp
               ELSE NULL
             END
           ) AS latest_24h_at,
           COALESCE(
-            SUM(CASE WHEN julianday(timestamp) >= julianday('now', '-7 day') THEN 1 ELSE 0 END),
+            SUM(CASE WHEN ${tsJulian("timestamp")} >= julianday('now', '-7 day') THEN 1 ELSE 0 END),
             0
           ) AS count_7d,
-          ${tokensValue("julianday(timestamp) >= julianday('now', '-7 day')")} AS tokens_7d,
+          ${tokensValue(`${tsJulian("timestamp")} >= julianday('now', '-7 day')`)} AS tokens_7d,
           MAX(
             CASE
-              WHEN julianday(timestamp) >= julianday('now', '-7 day')
+              WHEN ${tsJulian("timestamp")} >= julianday('now', '-7 day')
               THEN timestamp
               ELSE NULL
             END
@@ -2814,12 +2940,12 @@ export function getSafetyMetricCounts(): {
   arbitrageCandidates24h: number;
   calibrationSamples: number;
 } {
-  const sinceExpression = "datetime('now', '-1 day')";
+  const sinceExpression = "julianday('now', '-1 day')";
   const rejections24h = tableExists("anomaly_rejections")
     ? toCount(
         (db
           .prepare(
-            `SELECT COUNT(*) AS count FROM anomaly_rejections WHERE rejected_at >= ${sinceExpression}`
+            `SELECT COUNT(*) AS count FROM anomaly_rejections WHERE ${tsJulian("rejected_at")} >= ${sinceExpression}`
           )
           .get() as { count?: number } | undefined)?.count
       )
@@ -2828,7 +2954,7 @@ export function getSafetyMetricCounts(): {
     ? toCount(
         (db
           .prepare(
-            `SELECT COUNT(*) AS count FROM arbitrage_candidates WHERE scanned_at >= ${sinceExpression}`
+            `SELECT COUNT(*) AS count FROM arbitrage_candidates WHERE ${tsJulian("scanned_at")} >= ${sinceExpression}`
           )
           .get() as { count?: number } | undefined)?.count
       )
@@ -3742,33 +3868,12 @@ export function upsertMarketContextLink(payload: {
   assetSymbol?: string | null;
   metadata?: Record<string, unknown>;
 }): void {
-  db.prepare(
-    `
-      INSERT INTO market_context_links (
-        market_id,
-        event_ticker,
-        focus_type,
-        sport,
-        league,
-        team_ids_json,
-        asset_symbol,
-        metadata_json,
-        updated_at
-      )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(market_id, event_ticker)
-      DO UPDATE SET
-        focus_type = excluded.focus_type,
-        sport = excluded.sport,
-        league = excluded.league,
-        team_ids_json = excluded.team_ids_json,
-        asset_symbol = excluded.asset_symbol,
-        metadata_json = excluded.metadata_json,
-        updated_at = excluded.updated_at
-    `
-  ).run(
-    payload.marketId ?? null,
-    payload.eventTicker ?? null,
+  // UNIQUE(market_id, event_ticker) never conflicts when either key is NULL
+  // (SQLite treats NULLs as distinct), so ON CONFLICT would insert a duplicate
+  // on every refresh. Update by the NULL-normalized key, insert only if absent.
+  const marketId = payload.marketId ?? null;
+  const eventTicker = payload.eventTicker ?? null;
+  const values = [
     payload.focusType,
     payload.sport ?? null,
     payload.league ?? null,
@@ -3776,7 +3881,51 @@ export function upsertMarketContextLink(payload: {
     payload.assetSymbol ?? null,
     JSON.stringify(payload.metadata ?? {}),
     isoNow()
-  );
+  ];
+
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const updated = db
+      .prepare(
+        `
+          UPDATE market_context_links
+          SET
+            focus_type = ?,
+            sport = ?,
+            league = ?,
+            team_ids_json = ?,
+            asset_symbol = ?,
+            metadata_json = ?,
+            updated_at = ?
+          WHERE COALESCE(market_id, '') = COALESCE(?, '')
+            AND COALESCE(event_ticker, '') = COALESCE(?, '')
+        `
+      )
+      .run(...values, marketId, eventTicker);
+
+    if (Number(updated.changes) === 0) {
+      db.prepare(
+        `
+          INSERT INTO market_context_links (
+            focus_type,
+            sport,
+            league,
+            team_ids_json,
+            asset_symbol,
+            metadata_json,
+            updated_at,
+            market_id,
+            event_ticker
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `
+      ).run(...values, marketId, eventTicker);
+    }
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
 }
 
 export function getMarketContextLink(

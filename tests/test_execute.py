@@ -701,8 +701,8 @@ async def test_execute_position_live_mode_records_shadow_entry_order_when_reques
     mock_kalshi_client.get_orderbook = AsyncMock(
         return_value={
             "orderbook": {
-                "yes": [[0.60, 4], [0.61, 6], [0.62, 20]],
-                "no": [[0.40, 30]],
+                "no": [[0.40, 4], [0.39, 6], [0.38, 20]],
+                "yes": [[0.58, 30]],
             }
         }
     )
@@ -808,8 +808,8 @@ async def test_execute_position_paper_mode_records_shadow_entry_order_when_reque
     }
     mock_kalshi_client.get_orderbook.return_value = {
         "orderbook": {
-            "yes": [[0.60, 4], [0.61, 6], [0.62, 20]],
-            "no": [[0.40, 30]],
+            "no": [[0.40, 4], [0.39, 6], [0.38, 20]],
+            "yes": [[0.58, 30]],
         }
     }
 
@@ -1210,8 +1210,8 @@ async def _run_execute_position_for_parity_probe(*, live_mode: bool) -> Dict[str
     }
     mock_kalshi_client.get_orderbook.return_value = {
         "orderbook": {
-            "yes": [[0.27, 10]],
-            "no": [[0.73, 40]],
+            "no": [[0.73, 10]],
+            "yes": [[0.25, 40]],
         }
     }
 
@@ -1668,8 +1668,8 @@ async def test_execute_position_paper_mode_walks_visible_book_for_avg_fill_price
     # A FOK for 10 contracts should walk both levels and land at avg = 0.276.
     mock_kalshi_client.get_orderbook.return_value = {
         "orderbook": {
-            "yes": [[0.27, 4], [0.28, 6], [0.29, 20]],
-            "no": [[0.73, 40]],
+            "no": [[0.73, 4], [0.72, 6], [0.71, 20]],
+            "yes": [[0.25, 40]],
         }
     }
 
@@ -1730,8 +1730,8 @@ async def test_execute_position_paper_mode_rejects_when_book_too_thin_for_fok():
     }
     mock_kalshi_client.get_orderbook.return_value = {
         "orderbook": {
-            "yes": [[0.27, 5], [0.35, 50]],  # only 5 within slippage cap
-            "no": [[0.73, 40]],
+            "no": [[0.73, 5], [0.65, 50]],  # only 5 within slippage cap
+            "yes": [[0.25, 40]],
         }
     }
 
@@ -1797,8 +1797,8 @@ async def test_execute_position_shadow_mode_rejects_fok_fill_beyond_one_tick_sli
     }
     mock_kalshi_client.get_orderbook.return_value = {
         "orderbook": {
-            "yes": [[0.30, 5], [0.32, 50]],
-            "no": [[0.70, 50]],
+            "no": [[0.70, 5], [0.68, 50]],
+            "yes": [[0.28, 50]],
         }
     }
 

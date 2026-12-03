@@ -36,7 +36,7 @@ function isClosedDatabaseError(error: unknown): boolean {
   return code === "ERR_INVALID_STATE" || message.toLowerCase().includes("database is not open");
 }
 
-function mapAnalysisRequest(row: AnalysisRequestRow) {
+export function mapAnalysisRequest(row: AnalysisRequestRow) {
   return {
     requestId: row.request_id,
     targetType: row.target_type,

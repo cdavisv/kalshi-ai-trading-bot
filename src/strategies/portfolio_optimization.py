@@ -189,7 +189,15 @@ class AdvancedPortfolioOptimizer:
             optimal_allocation = self._multi_objective_optimization(
                 enhanced_opportunities, adjusted_fractions, correlation_matrix
             )
-            
+
+            # Step 5.5: Never allocate more than the (fractional,
+            # correlation-adjusted) Kelly size. The optimizer and its simple
+            # fallback otherwise ignore Kelly entirely (zero-Kelly
+            # opportunities were being handed 25% of capital).
+            optimal_allocation = self._cap_allocation_at_kelly(
+                optimal_allocation, adjusted_fractions
+            )
+
             # Step 6: Apply risk constraints
             final_allocation = self._apply_risk_constraints(optimal_allocation, enhanced_opportunities)
             
@@ -277,18 +285,20 @@ class AdvancedPortfolioOptimizer:
                 # Calculate basic Kelly fraction: f* = (bp - q) / b
                 # Where p = win probability, q = lose probability, b = odds
                 
-                win_prob = opp.predicted_probability
-                lose_prob = 1 - win_prob
-                
-                # Calculate odds from market price
-                if opp.market_probability > 0 and opp.market_probability < 1:
-                    odds = (1 - opp.market_probability) / opp.market_probability
+                # Kelly for a binary contract on the HELD side:
+                #   f* = (p_side - price_side) / (1 - price_side)
+                # edge > 0 -> hold YES, edge < 0 -> hold NO. (The old
+                # `edge > 0 and win_prob > 0.5` guard zeroed every NO trade
+                # and every YES trade priced below 50c.)
+                if opp.edge >= 0:
+                    side_prob = opp.predicted_probability
+                    side_price = opp.market_probability
                 else:
-                    odds = 1.0
-                
-                # Standard Kelly calculation
-                if opp.edge > 0 and win_prob > 0.5:
-                    kelly_standard = (odds * win_prob - lose_prob) / odds
+                    side_prob = 1 - opp.predicted_probability
+                    side_price = 1 - opp.market_probability
+
+                if 0 < side_price < 1 and side_prob > side_price:
+                    kelly_standard = (side_prob - side_price) / (1 - side_price)
                 else:
                     kelly_standard = 0.0
                 
@@ -425,11 +435,14 @@ class AdvancedPortfolioOptimizer:
         try:
             for i, market_id in enumerate(market_ids):
                 # Calculate average correlation with other markets
-                avg_correlation = np.mean([
-                    abs(correlation_matrix[i, j]) 
-                    for j in range(len(market_ids)) 
+                other_correlations = [
+                    abs(correlation_matrix[i, j])
+                    for j in range(len(market_ids))
                     if i != j
-                ])
+                ]
+                # A single opportunity has nothing to correlate with;
+                # np.mean([]) is NaN and poisoned the allocation.
+                avg_correlation = float(np.mean(other_correlations)) if other_correlations else 0.0
                 
                 # Adjust fraction based on correlation
                 # Higher correlation -> lower allocation
@@ -447,6 +460,27 @@ class AdvancedPortfolioOptimizer:
             self.logger.error(f"Error applying correlation adjustments: {e}")
         
         return adjusted_fractions
+
+    @staticmethod
+    def _cap_allocation_at_kelly(
+        allocation: Dict[str, float],
+        kelly_fractions: Dict[str, float],
+    ) -> Dict[str, float]:
+        """Cap each allocation at its fractional Kelly size; drop non-positive ones."""
+        capped: Dict[str, float] = {}
+        for market_id, fraction in (allocation or {}).items():
+            kelly_cap = kelly_fractions.get(market_id, 0.0)
+            try:
+                kelly_cap = float(kelly_cap)
+                fraction = float(fraction)
+            except (TypeError, ValueError):
+                continue
+            if not (np.isfinite(kelly_cap) and np.isfinite(fraction)):
+                continue
+            final = min(fraction, kelly_cap)
+            if final > 0:
+                capped[market_id] = final
+        return capped
 
     def _multi_objective_optimization(
         self,
@@ -1172,6 +1206,36 @@ async def _evaluate_immediate_trade(
             logger.error(f"Full error: {traceback.format_exc()}")
             return
         
+        # Enter at the held side's executable ask, not the mid: a mid-price
+        # limit can never fill against a book with any spread, which left
+        # unfilled (phantom) position rows behind.
+        executable_price = yes_ask if side == "YES" else no_ask
+        if not (0 < executable_price < 1):
+            logger.warning(f"⏭️ Skipping {opportunity.market_id} - no executable {side} ask")
+            return
+        shares = max(1, int(position_size / executable_price))
+        if shares * executable_price > available_cash:
+            logger.info(
+                f"⏭️ Cannot afford {shares} contracts at ask ${executable_price:.2f} "
+                f"(cash ${available_cash:.2f})"
+            )
+            return
+        if abs(executable_price - entry_price) > 1e-9:
+            exit_levels = StopLossCalculator.calculate_stop_loss_levels(
+                entry_price=executable_price,
+                side=side,
+                confidence=opportunity.confidence,
+                market_volatility=opportunity.volatility,
+                time_to_expiry_days=opportunity.time_to_expiry
+            )
+            position.stop_loss_price = exit_levels['stop_loss_price']
+            position.take_profit_price = exit_levels['take_profit_price']
+            position.max_hold_hours = exit_levels['max_hold_hours']
+            position.target_confidence_change = exit_levels['target_confidence_change']
+        entry_price = executable_price
+        position.entry_price = executable_price
+        position.quantity = shares
+
         # Execute immediately
         position_id = await db_manager.add_position(position)
         if position_id:
@@ -1185,6 +1249,9 @@ async def _evaluate_immediate_trade(
                 logger.info(f"✅ IMMEDIATE TRADE EXECUTED: {opportunity.market_id} - ${position_size:.0f} position")
             else:
                 logger.error(f"❌ IMMEDIATE TRADE FAILED: {opportunity.market_id}")
+                # Never leave an unfilled row open: it would later be
+                # "closed" with fictitious P&L.
+                await db_manager.update_position_status(position_id, "voided")
         
     except Exception as e:
         logger.error(f"Error in immediate trade evaluation for {opportunity.market_id}: {e}")

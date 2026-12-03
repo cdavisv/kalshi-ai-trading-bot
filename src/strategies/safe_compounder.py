@@ -35,6 +35,7 @@ from src.utils.kalshi_normalization import (
     get_fill_count,
     get_fill_price_dollars,
     get_last_price,
+    get_market_prices,
     get_market_volume,
     get_order_fill_count,
     get_portfolio_value_dollars,
@@ -86,10 +87,45 @@ def should_skip(ticker: str) -> bool:
     return any(upper.startswith(p.upper()) for p in SKIP_PREFIXES)
 
 
+# One price tick. The live book may not have moved against NO (YES up) by
+# more than this versus the last trade.
+BOOK_MOVE_TOLERANCE = 0.01
+
+
+def current_yes_reference(
+    yes_bid: Optional[float], yes_ask: Optional[float]
+) -> Optional[float]:
+    """
+    Current YES price used as the probability base: the bid/ask mid, falling
+    back to the bid; None when there is no YES bid at all.
+
+    The last TRADE price must not be the base: it is stale by construction,
+    so as the live book moved against NO the "edge" (1 - yes_last - NO ask)
+    grew, and a missing last price (0.0) read as a 99% NO probability.
+    """
+    bid = float(yes_bid or 0.0)
+    ask = float(yes_ask or 0.0)
+    if not (0.0 < bid < 1.0):
+        return None
+    if bid < ask < 1.0:
+        return (bid + ask) / 2.0
+    return bid
+
+
+def book_moved_against_no(yes_reference: float, yes_last: float) -> bool:
+    """True when the current YES price sits more than one tick above the last trade."""
+    if yes_last is None or yes_last <= 0:
+        return False  # no last trade to compare against
+    return yes_reference > yes_last + BOOK_MOVE_TOLERANCE + 1e-9
+
+
 def estimate_true_no_prob(yes_last: float, hours_to_expiry: float) -> float:
     """
     Estimate the true probability that NO wins.
     Returns estimated true NO probability in dollars (0.00-1.00).
+
+    ``yes_last`` is the current YES reference price (see
+    ``current_yes_reference``), not the last trade.
     """
     base_prob = 1.0 - yes_last
 
@@ -464,6 +500,15 @@ class SafeCompounder:
             if yes_last > 0.20:  # Only consider markets with YES ≤ $0.20
                 continue
 
+            # Probability base = current YES mid (fallback: bid); skip when
+            # the book has no YES bid, or has moved against NO vs last trade.
+            yes_bid, yes_ask, _no_bid, _no_ask = get_market_prices(m)
+            yes_reference = current_yes_reference(yes_bid, yes_ask)
+            if yes_reference is None or yes_reference > 0.20:
+                continue
+            if book_moved_against_no(yes_reference, yes_last):
+                continue
+
             close_time = m.get("close_time", "")
             hours_to_expiry = 720
             if close_time:
@@ -476,7 +521,7 @@ class SafeCompounder:
             if hours_to_expiry <= 0:
                 continue
 
-            true_no_prob = estimate_true_no_prob(yes_last, hours_to_expiry)
+            true_no_prob = estimate_true_no_prob(yes_reference, hours_to_expiry)
 
             candidates.append({
                 **m,
@@ -562,6 +607,22 @@ class SafeCompounder:
             if lowest_no_ask < self.min_no_ask:
                 continue
 
+            # Re-base the probability on the FRESH book (the candidate value
+            # came from the listing snapshot): YES bid = 1 - NO ask, YES ask
+            # = 1 - NO bid.
+            yes_reference = current_yes_reference(
+                1.0 - lowest_no_ask if yes_bids else None,
+                1.0 - best_no_bid if best_no_bid > 0 else None,
+            )
+            if yes_reference is None:
+                continue
+            if book_moved_against_no(yes_reference, get_last_price(m, "YES")):
+                logger.debug("Book moved against NO vs last trade: %s", ticker)
+                continue
+            true_no_prob = estimate_true_no_prob(
+                yes_reference, float(m.get("_hours_to_expiry", 720) or 0)
+            )
+
             edge = true_no_prob - lowest_no_ask
             if edge < self.min_edge:
                 continue
@@ -646,14 +707,23 @@ class SafeCompounder:
             flush=True,
         )
 
+        # Cash still available to commit this run (cents). Every order placed
+        # below reduces it; without this each order was sized against the
+        # full starting cash and the loop could "deploy" several times the
+        # account.
+        available_cash = float(cash)
+
         for opp in opportunities:
             ticker = opp["ticker"]
+
+            if available_cash <= 0:
+                break
 
             if ticker in pos_tickers or ticker in ord_tickers:
                 stats["skipped_existing"] += 1
                 continue
 
-            contracts = self._calculate_position_size(opp, account_value, cash)
+            contracts = self._calculate_position_size(opp, account_value, int(available_cash))
             if contracts < 1:
                 stats["skipped_size"] += 1
                 continue
@@ -681,6 +751,7 @@ class SafeCompounder:
                 stats["placed"] += 1
                 stats["total_potential_profit"] += profit
                 stats["total_deployed"] += cost
+                available_cash -= cost
                 continue
 
             try:
@@ -717,6 +788,7 @@ class SafeCompounder:
                 stats["placed"] += 1
                 stats["total_potential_profit"] += profit
                 stats["total_deployed"] += cost
+                available_cash -= cost
                 ord_tickers.add(ticker)
                 await asyncio.sleep(0.2)
 

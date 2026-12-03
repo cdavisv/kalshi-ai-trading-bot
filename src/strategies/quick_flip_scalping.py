@@ -76,6 +76,10 @@ class QuickFlipOpportunity:
     movement_indicator: str
     max_hold_time: int
     tick_size: float = 0.01
+    # Stop computed at gate time from the entry-time book (see
+    # ``_calculate_stop_loss_price``); the executor persists this exact level
+    # so the EV gate and the managed stop agree.
+    stop_loss_price: Optional[float] = None
 
 
 @dataclass
@@ -396,15 +400,20 @@ class QuickFlipScalpingStrategy:
         entry_price: float,
         exit_price: float,
         quantity: float,
+        entry_maker: bool = False,
     ) -> Dict[str, float]:
-        """Estimate gross/net PnL including maker entry and maker exit fees.
+        """Estimate gross/net PnL including the entry fee and a maker exit fee.
 
-        Quick-flip entries are submitted post-only (maker) — see
-        ``_execute_live_maker_entry`` — so the identification gate must price the
-        maker entry fee (1.75%), not the 4x-larger taker fee, or it inflates the
-        minimum profitable exit and rejects genuinely positive-EV scalps.
+        The identification gate prices the entry AT THE ASK, i.e. an entry
+        that crosses the spread, and the paper executor books exactly that
+        (taker fill at the ask, taker fee). The gate must therefore charge the
+        taker entry fee; pricing the cheaper maker fee approved scalps whose
+        booked P&L was negative. The same (conservative) assumption is used in
+        live mode so both modes make identical gate decisions. Pass
+        ``entry_maker=True`` only for a position that actually filled as a
+        resting maker order.
         """
-        entry_fee = self._estimate_kalshi_fee(entry_price, quantity, maker=True)
+        entry_fee = self._estimate_kalshi_fee(entry_price, quantity, maker=entry_maker)
         exit_fee = self._estimate_kalshi_fee(exit_price, quantity, maker=True)
         gross_profit = (exit_price - entry_price) * quantity
         fees_paid = entry_fee + exit_fee
@@ -428,6 +437,7 @@ class QuickFlipScalpingStrategy:
         quantity: float,
         net_profit_at_target: float,
         tick_size: float = 0.01,
+        current_bid: Optional[float] = None,
     ) -> Optional[float]:
         """
         Break-even win probability for this scalp's reward/risk profile.
@@ -436,18 +446,20 @@ class QuickFlipScalpingStrategy:
         ``p * reward - (1 - p) * risk > 0``, i.e. ``p > risk / (risk +
         reward)``. Reward is the fee-inclusive net profit at the target
         exit; risk is the stop-loss scenario — full stop distance plus the
-        *maker* entry fee (entries are post-only) plus a *taker* exit fee
-        (stop exits cross the spread, they do not rest). The stop distance is
-        priced over the SAME tick-floored stop the executor actually places
-        (``_calculate_stop_loss_price``); pricing risk over the un-floored
-        stop understates true risk at low entry prices and admitted
-        negative-EV scalps. Returns None when the inputs are degenerate
-        (callers should already have rejected those).
+        *taker* entry fee (the gate prices an entry that crosses at the ask,
+        which is what the paper executor books) plus a *taker* exit fee
+        (stop exits hit the bid, they do not rest). The stop distance is
+        priced over the SAME stop the executor actually places
+        (``_calculate_stop_loss_price`` with the entry-time bid): a stop
+        exit fills at the bid, so the stop sits below the entry-time bid and
+        the loss is measured from the entry ask down to it. Returns None when
+        the inputs are degenerate (callers should already have rejected
+        those).
         """
         stop_price = self._calculate_stop_loss_price(
-            entry_price=entry_price, tick_size=tick_size
+            entry_price=entry_price, tick_size=tick_size, current_bid=current_bid
         )
-        entry_fee = self._estimate_kalshi_fee(entry_price, quantity, maker=True)
+        entry_fee = self._estimate_kalshi_fee(entry_price, quantity, maker=False)
         stop_exit_fee = self._estimate_kalshi_fee(stop_price, quantity, maker=False)
         risk = (entry_price - stop_price) * quantity + entry_fee + stop_exit_fee
         reward = float(net_profit_at_target)
@@ -482,6 +494,7 @@ class QuickFlipScalpingStrategy:
         quantity: float,
         tick_size: float,
         market_info: Optional[Dict[str, Any]] = None,
+        entry_maker: bool = False,
     ) -> float:
         """Return the lowest valid exit price that clears fees and net profit target."""
         candidate_price = self._round_up_to_valid_tick(
@@ -495,6 +508,7 @@ class QuickFlipScalpingStrategy:
                 entry_price=entry_price,
                 exit_price=candidate_price,
                 quantity=quantity,
+                entry_maker=entry_maker,
             )
             if (
                 profit_estimate["net_profit"] >= self.config.min_net_profit_per_trade
@@ -540,10 +554,30 @@ class QuickFlipScalpingStrategy:
         *,
         entry_price: float,
         tick_size: float,
+        current_bid: Optional[float] = None,
+        spread: Optional[float] = None,
     ) -> float:
-        """Return a protective stop level for quick flips."""
+        """Return a protective stop level for quick flips.
+
+        The stop triggers on ``max(bid, last) <= stop`` and exits at the bid.
+        A pure percentage stop floored to the tick is just one tick under a
+        low-priced entry — i.e. at or above the bid that existed when we
+        bought at the ask — so positions stopped out in the same cycle on an
+        unchanged quote. When the entry-time bid is known the stop is
+        therefore also held at least ``spread + one tick`` below that bid
+        (floor: one tick).
+        """
+        if tick_size <= 0:
+            tick_size = 0.01
         stop_price = entry_price * (1.0 - self.config.stop_loss_pct)
-        stop_price = math.floor(stop_price / tick_size) * tick_size
+        stop_price = math.floor(stop_price / tick_size + 1e-9) * tick_size
+        if current_bid is not None and current_bid > 0:
+            if spread is None:
+                spread = entry_price - current_bid
+            spread = max(0.0, float(spread))
+            bid_stop = current_bid - spread - tick_size
+            bid_stop = math.floor(bid_stop / tick_size + 1e-9) * tick_size
+            stop_price = min(stop_price, bid_stop)
         return round(max(tick_size, stop_price), 4)
 
     @staticmethod
@@ -724,6 +758,8 @@ class QuickFlipScalpingStrategy:
             quantity=position.quantity,
             tick_size=tick_size,
             market_info=market_info,
+            # Live entries rest post-only (maker); paper entries cross (taker).
+            entry_maker=bool(getattr(position, "live", False)),
         )
         if profit_floor > 0.95:
             return None
@@ -902,6 +938,8 @@ class QuickFlipScalpingStrategy:
                 position.stop_loss_price = self._calculate_stop_loss_price(
                     entry_price=actual_fill_price,
                     tick_size=tick_size,
+                    current_bid=best_bid,
+                    spread=best_ask - best_bid,
                 )
                 position.take_profit_price = await self._calculate_dynamic_exit_price(position, market_info)
                 position.max_hold_hours = max(1, math.ceil(self.config.max_hold_minutes / 60))
@@ -1382,6 +1420,19 @@ class QuickFlipScalpingStrategy:
             return None
 
         tick_size = get_market_tick_size(market_info, current_ask)
+
+        # The stop exits at the bid and triggers on max(bid, last). Reject
+        # entries that would already be at/below their own stop on the
+        # current, unchanged quote (they stop out in the same cycle).
+        stop_loss_price = self._calculate_stop_loss_price(
+            entry_price=current_ask,
+            tick_size=tick_size,
+            current_bid=current_bid,
+        )
+        entry_mark = max(current_bid, get_last_price(market_info, side))
+        if current_bid <= stop_loss_price + 1e-9 or entry_mark <= stop_loss_price + 1e-9:
+            return None
+
         min_profit_margin_exit = self._round_up_to_valid_tick(
             price=current_ask * (1 + self.config.min_profit_margin),
             tick_size=tick_size,
@@ -1477,6 +1528,7 @@ class QuickFlipScalpingStrategy:
                 quantity=quantity,
                 net_profit_at_target=profit_estimate["net_profit"],
                 tick_size=tick_size,
+                current_bid=current_bid,
             )
             if required_win_probability is not None:
                 required_win_probability = min(
@@ -1537,6 +1589,7 @@ class QuickFlipScalpingStrategy:
             movement_indicator=reason,
             max_hold_time=self.config.max_hold_minutes,
             tick_size=tick_size,
+            stop_loss_price=stop_loss_price,
         )
 
     async def _heuristic_movement_analysis(
@@ -1916,9 +1969,16 @@ Respond with JSON only:
                 )
             if success:
                 if not live_mode:
-                    position.stop_loss_price = self._calculate_stop_loss_price(
-                        entry_price=position.entry_price,
-                        tick_size=opportunity.tick_size,
+                    # Persist the stop the EV gate priced (anchored below the
+                    # entry-time bid); fall back to the percentage stop only
+                    # for opportunities built without one.
+                    position.stop_loss_price = (
+                        opportunity.stop_loss_price
+                        if opportunity.stop_loss_price
+                        else self._calculate_stop_loss_price(
+                            entry_price=position.entry_price,
+                            tick_size=opportunity.tick_size,
+                        )
                     )
                     position.take_profit_price = opportunity.exit_price
                     position.max_hold_hours = max(1, math.ceil(self.config.max_hold_minutes / 60))
@@ -2084,6 +2144,18 @@ Respond with JSON only:
             self.logger.error(f"Error placing immediate sell order: {exc}")
             return {"success": False}
 
+    def _max_hold_elapsed(self, position: Position, *, now: Optional[datetime] = None) -> bool:
+        """True once a position has been held for ``max_hold_minutes`` or longer."""
+        max_hold_minutes = float(self.config.max_hold_minutes or 0)
+        opened_at = getattr(position, "timestamp", None)
+        if max_hold_minutes <= 0 or not isinstance(opened_at, datetime):
+            return False
+        if now is None:
+            # Position timestamps are written naive-local; honor an offset
+            # when a row does carry one.
+            now = datetime.now(opened_at.tzinfo) if opened_at.tzinfo else datetime.now()
+        return (now - opened_at).total_seconds() >= max_hold_minutes * 60.0
+
     async def manage_active_positions(self) -> Dict:
         """Manage in-memory quick-flip positions for the current runtime."""
         return await self.manage_live_positions(persisted_only=False)
@@ -2098,6 +2170,7 @@ Respond with JSON only:
             "side_mismatches": 0,
             "orders_adjusted": 0,
             "losses_cut": 0,
+            "time_exits": 0,
             "total_pnl": 0.0,
         }
 
@@ -2172,17 +2245,18 @@ Respond with JSON only:
                         await self.db_manager.update_simulated_order(int(order.id), status="cancelled")
                     results["orders_cancelled"] += len(resting_orders)
 
-                    market_result = get_market_result(market_info)
-                    if market_result:
-                        exit_price = (
-                            1.0 if str(market_result).upper() == position.side.upper() else 0.0
+                    market_result = str(get_market_result(market_info) or "").strip().lower()
+                    if market_result not in {"yes", "no"}:
+                        # Closed but not yet determined: there is no price to
+                        # book. Leave the position open and resolve it at
+                        # 1.00/0.00 once the result is published (booking the
+                        # last trade / bid / entry here was fictitious P&L).
+                        self.logger.info(
+                            f"Paper quick flip {position.market_id} is {market_status} "
+                            "without a result yet; leaving open until settlement"
                         )
-                    else:
-                        exit_price = (
-                            get_last_price(market_info, position.side)
-                            or get_best_bid_price(market_info, position.side)
-                            or position.entry_price
-                        )
+                        continue
+                    exit_price = 1.0 if market_result == position.side.lower() else 0.0
 
                     exit_result = await record_simulated_position_exit(
                         position=position,
@@ -2245,6 +2319,56 @@ Respond with JSON only:
                         self.active_positions.pop(position.market_id, None)
                         self.pending_sells.pop(position.market_id, None)
                         results["losses_cut"] += 1
+                        results["positions_closed"] += 1
+                        results["total_pnl"] += float(exit_result["net_pnl"])
+                    continue
+
+                # Max-hold exit: a scalp that hit neither its target nor its
+                # stop within the hold window is closed at the bid instead of
+                # riding to settlement (``max_hold_until`` used to be written
+                # but never read).
+                if self._max_hold_elapsed(position):
+                    self.logger.warning(
+                        f"Quick flip max hold ({self.config.max_hold_minutes}m) elapsed for "
+                        f"{position.market_id}; exiting at bid {current_price:.4f}"
+                    )
+                    if current_price <= 0 or current_price >= 1:
+                        self.logger.warning(
+                            f"Cannot time-exit quick flip {position.market_id}: "
+                            f"invalid best bid {current_price:.4f}"
+                        )
+                        continue
+                    if live_mode:
+                        results["orders_cancelled"] += int(
+                            await self._cancel_resting_exit_orders(position) or 0
+                        )
+                        cut_success = await self._cut_losses_market_order(position)
+                        if cut_success:
+                            results["time_exits"] += 1
+                    else:
+                        resting_orders = await self.db_manager.get_simulated_orders(
+                            strategy="quick_flip_scalping",
+                            market_id=position.market_id,
+                            side=position.side,
+                            action="sell",
+                            status="resting",
+                        )
+                        for order in resting_orders:
+                            await self.db_manager.update_simulated_order(int(order.id), status="cancelled")
+                        results["orders_cancelled"] += len(resting_orders)
+                        exit_result = await record_simulated_position_exit(
+                            position=position,
+                            exit_price=current_price,
+                            db_manager=self.db_manager,
+                            rationale_suffix=f"PAPER QUICK FLIP MAX HOLD EXIT @ ${current_price:.4f}",
+                            entry_maker=False,
+                            exit_maker=False,
+                            charge_entry_fee=True,
+                            charge_exit_fee=True,
+                        )
+                        self.active_positions.pop(position.market_id, None)
+                        self.pending_sells.pop(position.market_id, None)
+                        results["time_exits"] += 1
                         results["positions_closed"] += 1
                         results["total_pnl"] += float(exit_result["net_pnl"])
                     continue
