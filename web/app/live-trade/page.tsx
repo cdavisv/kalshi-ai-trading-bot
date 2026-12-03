@@ -367,6 +367,14 @@ export default async function LiveTradePage({
 
   return (
     <div className="space-y-6">
+      {payload.bridgeError ? (
+        <p
+          role="alert"
+          className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800"
+        >
+          Live event feed unavailable; showing stored decisions only. {payload.bridgeError}
+        </p>
+      ) : null}
       <Panel
         eyebrow="Live Trade"
         title="Ranked event feed for the W5 decision loop"

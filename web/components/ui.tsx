@@ -16,6 +16,14 @@ const NAV_LINKS = [
     label: "Quick Flip"
   },
   {
+    href: "/stocks",
+    label: "Stocks"
+  },
+  {
+    href: "/follow",
+    label: "Follow Bots"
+  },
+  {
     href: "/markets",
     label: "Markets"
   },

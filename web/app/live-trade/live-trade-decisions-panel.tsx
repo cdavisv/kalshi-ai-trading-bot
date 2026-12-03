@@ -23,6 +23,7 @@ import {
   useLiveStream
 } from "../../lib/use-live-stream";
 import type {
+  LiveTradeDecisionGateSnapshot,
   LiveTradeDecisionFeedPayload,
   LiveTradeDecisionFeedbackRecord,
   LiveTradeDecisionRecord
@@ -109,6 +110,255 @@ function formatPrice(value: number | null): string {
   }
 
   return value.toFixed(3);
+}
+
+function formatProbability(value: number | null): string {
+  if (value === null || value === undefined) {
+    return "n/a";
+  }
+
+  if (value >= 0 && value <= 1) {
+    return `${(value * 100).toFixed(1)}%`;
+  }
+
+  return value.toFixed(3);
+}
+
+function formatEdgeCents(value: number | null): string {
+  if (value === null || value === undefined) {
+    return "n/a";
+  }
+
+  const cents = Math.abs(value) <= 1 ? value * 100 : value;
+  return `${cents.toFixed(1)}c`;
+}
+
+function formatSignedEdgeCents(value: number): string {
+  const cents = Math.abs(value) <= 1 ? value * 100 : value;
+  return `${cents >= 0 ? "+" : ""}${cents.toFixed(1)}c`;
+}
+
+function readNumberFromRecord(
+  record: Record<string, unknown> | null,
+  keys: string[]
+): number | null {
+  if (!record) {
+    return null;
+  }
+
+  for (const key of keys) {
+    const value = record[key];
+    if (value === null || value === undefined || value === "") {
+      continue;
+    }
+
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) {
+      return parsed;
+    }
+  }
+
+  return null;
+}
+
+function readTextFromRecord(
+  record: Record<string, unknown> | null,
+  keys: string[]
+): string | null {
+  if (!record) {
+    return null;
+  }
+
+  for (const key of keys) {
+    const value = record[key];
+    if (value === null || value === undefined) {
+      continue;
+    }
+
+    const normalized = String(value).trim();
+    if (normalized) {
+      return normalized;
+    }
+  }
+
+  return null;
+}
+
+function getExternalPriorLabel(
+  label: string,
+  model: Record<string, unknown> | null,
+  probabilityKeys: string[],
+  extraKeys: string[]
+): string | null {
+  if (!model) {
+    return null;
+  }
+
+  const probability = readNumberFromRecord(model, probabilityKeys);
+  const poolWeight = readNumberFromRecord(model, ["pool_weight", "poolWeight"]);
+  const extras = extraKeys
+    .map((key) => readTextFromRecord(model, [key]))
+    .filter(Boolean)
+    .slice(0, 1);
+  const parts = [
+    probability !== null ? formatProbability(probability) : null,
+    poolWeight !== null ? `w ${formatProbability(poolWeight)}` : null,
+    ...extras
+  ].filter(Boolean);
+
+  return parts.length > 0 ? `${label} ${parts.join(" / ")}` : label;
+}
+
+function getGateOutcome(
+  snapshot: LiveTradeDecisionGateSnapshot
+): {
+  tone: "neutral" | "positive" | "negative";
+  label: string;
+  marginLabel: string;
+} {
+  if (snapshot.netEdge === null || snapshot.effectiveMinNetEdge === null) {
+    return {
+      tone: "neutral",
+      label: "Gate inputs partial",
+      marginLabel: "Threshold comparison unavailable"
+    };
+  }
+
+  const margin = snapshot.netEdge - snapshot.effectiveMinNetEdge;
+  if (margin >= 0) {
+    return {
+      tone: "positive",
+      label: "Edge cleared",
+      marginLabel: `${formatSignedEdgeCents(margin)} over required edge`
+    };
+  }
+
+  return {
+    tone: "negative",
+    label: "Edge short",
+    marginLabel: `${formatSignedEdgeCents(margin)} below required edge`
+  };
+}
+
+export function LiveTradeGateSnapshotSummary({
+  snapshot
+}: {
+  snapshot: LiveTradeDecisionGateSnapshot | null;
+}) {
+  if (!snapshot) {
+    return null;
+  }
+
+  const gateOutcome = getGateOutcome(snapshot);
+  const externalPriors = [
+    getExternalPriorLabel(
+      "Weather",
+      snapshot.weatherModel,
+      ["weather_model_yes_probability", "weatherModelYesProbability"],
+      ["weather_model_method", "weatherModelMethod"]
+    ),
+    getExternalPriorLabel(
+      "Sports",
+      snapshot.sportsModel,
+      ["sportsbook_yes_probability", "sportsbookYesProbability"],
+      ["matched_side", "matchedSide", "source"]
+    ),
+    getExternalPriorLabel(
+      "Cross-market",
+      snapshot.crossMarketModel,
+      ["polymarket_yes_probability", "polymarketYesProbability"],
+      ["mapping_confidence", "mappingConfidence"]
+    )
+  ].filter(Boolean);
+  const gateFacts = [
+    `LLM fair ${formatProbability(snapshot.fairYesProbability)}`,
+    snapshot.metaAdjustedFairYesProbability !== null
+      ? `Meta fair ${formatProbability(snapshot.metaAdjustedFairYesProbability)}`
+      : null,
+    `Market prior ${formatProbability(snapshot.marketYesPrior)}`,
+    snapshot.marketPriorSegment
+      ? `Segment ${snapshot.marketPriorSegment}`
+      : "Segment n/a",
+    snapshot.blendedYesProbability !== null
+      ? `Blended YES ${formatProbability(snapshot.blendedYesProbability)}`
+      : null,
+    snapshot.winProbability !== null
+      ? `P(win) ${formatProbability(snapshot.winProbability)}`
+      : null
+  ].filter(Boolean);
+  const gateInputs = [
+    snapshot.disagreement !== null
+      ? `Disagreement ${formatProbability(snapshot.disagreement)}`
+      : null,
+    snapshot.disagreementEdgePadding !== null
+      ? `Padding ${formatEdgeCents(snapshot.disagreementEdgePadding)}`
+      : null,
+    snapshot.spreadCents !== null
+      ? `Spread ${formatEdgeCents(snapshot.spreadCents)}`
+      : null,
+    snapshot.topDepthContracts !== null
+      ? `Depth ${snapshot.topDepthContracts}`
+      : null,
+    snapshot.expectsMakerEntry !== null
+      ? snapshot.expectsMakerEntry
+        ? "Maker entry"
+        : "Taker entry"
+      : null
+  ].filter(Boolean);
+
+  return (
+    <div className="mt-4 border-t border-slate-200 pt-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-xs uppercase tracking-[0.22em] text-slate-400">
+          Gate
+        </span>
+        <Badge tone={gateOutcome.tone}>{gateOutcome.label}</Badge>
+        <span className="text-sm font-medium text-steel">
+          Net {formatEdgeCents(snapshot.netEdge)} / required{" "}
+          {formatEdgeCents(snapshot.effectiveMinNetEdge)}
+        </span>
+        <span className="text-sm text-slate-500">
+          {gateOutcome.marginLabel}
+        </span>
+      </div>
+
+      <div className="mt-3 flex flex-wrap gap-2 text-xs text-slate-600">
+        {gateFacts.map((item) => (
+          <span
+            key={item}
+            className="rounded-full border border-slate-200 bg-white px-3 py-1"
+          >
+            {item}
+          </span>
+        ))}
+      </div>
+
+      <div className="mt-3 flex flex-wrap gap-2 text-xs text-slate-600">
+        {externalPriors.length > 0 ? (
+          externalPriors.map((item) => (
+            <span
+              key={item}
+              className="rounded-full border border-emerald-100 bg-emerald-50 px-3 py-1 text-emerald-700"
+            >
+              {item}
+            </span>
+          ))
+        ) : (
+          <span className="rounded-full border border-slate-200 bg-white px-3 py-1">
+            No pooled external prior
+          </span>
+        )}
+      </div>
+
+      {gateInputs.length > 0 ? (
+        <div className="mt-3 flex flex-wrap gap-2 text-xs text-slate-500">
+          {gateInputs.map((item) => (
+            <span key={item}>{item}</span>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 function getDecisionTone(
@@ -1053,6 +1303,8 @@ export function LiveTradeDecisionsPanel({
                     ))}
                   </div>
                 ) : null}
+
+                <LiveTradeGateSnapshotSummary snapshot={record.gateSnapshot} />
 
                 <LiveTradeDecisionFeedback record={record} />
 

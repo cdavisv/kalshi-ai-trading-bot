@@ -191,7 +191,8 @@ class PositionLimitsManager:
             for candidate in closure_candidates:
                 try:
                     # Close the position
-                    await self._close_position(candidate)
+                    if not await self._close_position(candidate):
+                        continue
                     closed_positions.append(candidate.market_id)
                     self.logger.info(f"✅ CLOSED POSITION: {candidate.market_id} (Priority: {candidate.priority_score:.2f})")
                 except Exception as e:
@@ -360,16 +361,60 @@ class PositionLimitsManager:
             return 0.0
     
     async def _close_position(self, candidate: PositionToClose) -> bool:
-        """Close a position (mark as closed in database)."""
+        """
+        Exit a position to get back under the limits.
+
+        Paper positions go through the normal paper exit recorder (sold at the
+        current bid with the taker fee) so the P&L is logged. Live positions
+        are NOT touched here: flipping the row to "closed" sells nothing and
+        would hide contracts still held on the exchange, so they are left for
+        the position tracker's real exit path.
+        """
         try:
-            # Update position status to closed
-            await self.db_manager.update_position_status(candidate.position_id, "closed")
-            
-            # Log the closure
-            self.logger.info(f"Position {candidate.market_id} closed due to position limits")
-            
+            position = await self.db_manager.get_position_by_id(candidate.position_id)
+            if position is None or position.status != "open":
+                return False
+
+            if position.live:
+                self.logger.warning(
+                    f"Position limits exceeded but {candidate.market_id} is a LIVE position; "
+                    "leaving it open for the tracker (no order was sent, so it is not closed)"
+                )
+                return False
+
+            from src.jobs.execute import record_simulated_position_exit
+            from src.utils.kalshi_normalization import get_best_bid_price
+            from src.utils.trade_pricing import extract_fee_metadata
+
+            market_response = await self.kalshi_client.get_market(position.market_id)
+            market_info = market_response.get("market", {}) if isinstance(market_response, dict) else {}
+            best_bid = get_best_bid_price(market_info, position.side) if market_info else 0.0
+            if not 0 < best_bid < 1:
+                self.logger.warning(
+                    f"Cannot close paper position {candidate.market_id} for position limits: "
+                    "no executable bid; leaving it open"
+                )
+                return False
+
+            fee_metadata = extract_fee_metadata(market_info)
+            await record_simulated_position_exit(
+                position=position,
+                exit_price=best_bid,
+                db_manager=self.db_manager,
+                rationale_suffix=f"PAPER EXIT: position_limit_enforcement @ ${best_bid:.4f}",
+                entry_maker=False,
+                exit_maker=False,
+                charge_entry_fee=True,
+                charge_exit_fee=True,
+                exit_fee_type=fee_metadata.fee_type,
+                exit_fee_multiplier=fee_metadata.fee_multiplier,
+                exit_fee_waiver_expiration_time=fee_metadata.fee_waiver_expiration_time,
+            )
+            self.logger.info(
+                f"Paper position {candidate.market_id} exited at ${best_bid:.4f} due to position limits"
+            )
             return True
-            
+
         except Exception as e:
             self.logger.error(f"Error closing position {candidate.market_id}: {e}")
             return False

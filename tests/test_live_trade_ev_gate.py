@@ -1,5 +1,6 @@
 """Tests for the deterministic fee-aware EV gate in the live-trade loop."""
 
+import json
 from pathlib import Path
 from uuid import uuid4
 
@@ -186,6 +187,113 @@ async def test_ev_gate_approves_strong_edge(monkeypatch):
 
     rows = await db_manager.list_live_trade_decisions(limit=5, step="execution")
     assert rows[0]["status"] == "executed"
+    payload = json.loads(rows[0]["payload_json"])
+    assert payload["rollout_cohort"]["id"] == payload["gate_snapshot"]["rollout_cohort"]["id"]
+    assert set(payload["rollout_cohort"]["flags"]) == {
+        "DECIDE_USE_CANONICAL_GATE",
+        "CROSS_MARKET_POOL_ENABLED",
+        "MAX_PORTFOLIO_USAGE_PCT",
+        "MAX_EVENT_CONCENTRATION_PCT",
+    }
+
+
+async def test_ev_gate_snapshot_records_cross_market_rejection_diagnostic(monkeypatch):
+    monkeypatch.setattr(settings.trading, "live_trading_enabled", False, raising=False)
+    monkeypatch.setattr(settings.trading, "cross_market_pool_enabled", True, raising=False)
+    monkeypatch.setattr(settings.trading, "cross_market_min_mapping_confidence", 0.65, raising=False)
+    monkeypatch.setattr(settings.trading, "cross_market_min_volume_usd", 2000.0, raising=False)
+    monkeypatch.setattr(settings.trading, "cross_market_max_age_seconds", 900.0, raising=False)
+    monkeypatch.setattr(settings.trading, "live_trade_min_top_depth_contracts", 0, raising=False)
+    monkeypatch.setattr(settings.trading, "calibration_shrink_enabled", False, raising=False)
+    monkeypatch.setattr(settings.trading, "ml_meta_model_enabled", False, raising=False)
+    monkeypatch.setattr(settings.sports, "enabled", False, raising=False)
+    db_manager = await _build_test_db_manager("ev_gate_cross_reject")
+    loop = _build_loop(db_manager)
+    loop._harvest_cross_market_probabilities(
+        {
+            "cross_market_context": {
+                "matches": [
+                    {
+                        "kalshi_ticker": "KXEVGATE-M1",
+                        "polymarket_id": "pm-lowconf",
+                        "polymarket_question": "Will Team E win?",
+                        "polymarket_yes_price": 0.72,
+                        "mapping_confidence": 0.40,
+                        "polymarket_volume_usd": 50000,
+                    }
+                ]
+            }
+        }
+    )
+
+    event = _event()
+    executed = await loop._execute_final_intent(
+        run_id="run-ev-gate-cross-reject",
+        final_intent=_final_intent(fair_yes_probability=0.50, limit_price=0.50),
+        event_map={event["event_ticker"]: event},
+    )
+    await loop.close()
+
+    assert executed is False
+    rows = await db_manager.list_live_trade_decisions(limit=5, step="execution")
+    payload = json.loads(rows[0]["payload_json"])
+    diagnostic = payload["cross_market_diagnostic"]
+    assert payload["cross_market_model"] is None
+    assert diagnostic["eligible"] is False
+    assert diagnostic["rejection_codes"] == ["low_mapping_confidence"]
+    assert diagnostic["thresholds"]["min_mapping_confidence"] == pytest.approx(0.65)
+
+
+async def test_ev_gate_snapshot_marks_pooled_cross_market_diagnostic(monkeypatch):
+    monkeypatch.setattr(settings.trading, "live_trading_enabled", False, raising=False)
+    monkeypatch.setattr(settings.trading, "cross_market_pool_enabled", True, raising=False)
+    monkeypatch.setattr(settings.trading, "cross_market_min_mapping_confidence", 0.65, raising=False)
+    monkeypatch.setattr(settings.trading, "cross_market_min_volume_usd", 2000.0, raising=False)
+    monkeypatch.setattr(settings.trading, "cross_market_max_age_seconds", 900.0, raising=False)
+    monkeypatch.setattr(settings.trading, "cross_market_pool_weight_base", 0.30, raising=False)
+    monkeypatch.setattr(settings.trading, "cross_market_pool_weight_cap", 0.30, raising=False)
+    monkeypatch.setattr(settings.trading, "live_trade_min_top_depth_contracts", 0, raising=False)
+    monkeypatch.setattr(settings.trading, "live_trade_kelly_sizing_enabled", False, raising=False)
+    monkeypatch.setattr(settings.trading, "calibration_shrink_enabled", False, raising=False)
+    monkeypatch.setattr(settings.trading, "ml_meta_model_enabled", False, raising=False)
+    monkeypatch.setattr(settings.ensemble, "market_blend_model_weight", 1.0, raising=False)
+    monkeypatch.setattr(settings.sports, "enabled", False, raising=False)
+    db_manager = await _build_test_db_manager("ev_gate_cross_pooled")
+    execute_calls = []
+    loop = _build_loop(db_manager, execute_calls=execute_calls)
+    loop._harvest_cross_market_probabilities(
+        {
+            "cross_market_context": {
+                "matches": [
+                    {
+                        "kalshi_ticker": "KXEVGATE-M1",
+                        "polymarket_id": "pm-good",
+                        "polymarket_question": "Will Team E win?",
+                        "polymarket_yes_price": 0.95,
+                        "mapping_confidence": 0.90,
+                        "polymarket_volume_usd": 50000,
+                    }
+                ]
+            }
+        }
+    )
+
+    event = _event()
+    executed = await loop._execute_final_intent(
+        run_id="run-ev-gate-cross-pooled",
+        final_intent=_final_intent(fair_yes_probability=0.55, limit_price=0.50),
+        event_map={event["event_ticker"]: event},
+    )
+    await loop.close()
+
+    assert executed is True
+    assert len(execute_calls) == 1
+    rows = await db_manager.list_live_trade_decisions(limit=5, step="execution")
+    payload = json.loads(rows[0]["payload_json"])
+    snapshot = payload["gate_snapshot"]
+    assert snapshot["cross_market_model"]["polymarket_yes_probability"] == pytest.approx(0.95)
+    assert snapshot["cross_market_diagnostic"]["pooled"] is True
+    assert snapshot["cross_market_diagnostic"]["rejection_codes"] == []
 
 
 async def test_confidence_gate_blocks_low_confidence(monkeypatch):

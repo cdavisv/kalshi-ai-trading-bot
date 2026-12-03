@@ -646,9 +646,10 @@ def test_required_win_probability_matches_reward_risk_arithmetic():
         entry_price=0.19, quantity=25, net_profit_at_target=0.40, tick_size=0.01
     )
     # Risk is priced over the SAME tick-floored stop the executor places, with a
-    # maker entry fee (post-only entry) and a taker stop-exit fee (stops cross).
+    # taker entry fee (the gate prices an entry that crosses at the ask, which
+    # is what the paper executor books) and a taker stop-exit fee (stops cross).
     stop_price = strategy._calculate_stop_loss_price(entry_price=0.19, tick_size=0.01)
-    entry_fee = strategy._estimate_kalshi_fee(0.19, 25, maker=True)
+    entry_fee = strategy._estimate_kalshi_fee(0.19, 25, maker=False)
     stop_fee = strategy._estimate_kalshi_fee(stop_price, 25, maker=False)
     risk = (0.19 - stop_price) * 25 + entry_fee + stop_fee
     assert required == pytest.approx(risk / (risk + 0.40))

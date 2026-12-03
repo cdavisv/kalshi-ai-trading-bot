@@ -1753,6 +1753,13 @@ def test_iter_research_payload_snapshots_yields_one_per_adapter() -> None:
             "signals": {},
             "error": "timeout",
         },
+        "cross_market_context": {
+            "category": "cross_market",
+            "source": "polymarket.gamma",
+            "match_count": 1,
+            "matches": [{"kalshi_ticker": "KXEVT-M1"}],
+            "error": None,
+        },
         "crypto_context": None,
     }
 
@@ -1763,10 +1770,12 @@ def test_iter_research_payload_snapshots_yields_one_per_adapter() -> None:
     assert "espn.scoreboard" in sources
     assert "coingecko.simple-price" in sources  # bitcoin fallback applied
     assert "fred.series" in sources
+    assert "polymarket.gamma" in sources
     assert "rss-aggregator" in sources
     assert statuses["espn.scoreboard"] == "healthy"
     assert statuses["coingecko.simple-price"] == "healthy"
     assert statuses["fred.series"] == "unavailable"
+    assert statuses["polymarket.gamma"] == "healthy"
     assert statuses["rss-aggregator"] == "healthy"
 
 

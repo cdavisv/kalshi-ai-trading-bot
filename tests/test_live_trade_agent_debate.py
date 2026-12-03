@@ -102,6 +102,9 @@ async def test_live_trade_loop_runs_full_agent_debate_and_persists_every_step(mo
     monkeypatch.setattr(settings.trading, "shadow_mode_enabled", False, raising=False)
     monkeypatch.setattr(settings.trading, "daily_ai_budget", 25.0, raising=False)
     monkeypatch.setattr(settings.trading, "max_position_size_pct", 3.0, raising=False)
+    # Debate-persistence test: the fixture's below-ask limit only cleared the EV
+    # gate at (wrong) maker fees; the gate costs entries at taker fees now.
+    monkeypatch.setattr(settings.trading, "live_trade_min_net_edge", 0.0, raising=False)
 
     db = await _fresh_db("agent_debate_e2e")
 

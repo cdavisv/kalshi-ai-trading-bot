@@ -8,13 +8,20 @@ export function LineChart({
   title,
   data,
   color = "#0f766e",
-  yAxisLabel = "Value"
+  yAxisLabel = "Value",
+  multiDay = false
 }: {
   title: string;
   data: Array<{ timestamp: string; value: number }>;
   color?: string;
   yAxisLabel?: string;
+  /** Series spans days: label points with the date and fit the y-axis to the data. */
+  multiDay?: boolean;
 }) {
+  const label = (timestamp: string) =>
+    multiDay
+      ? new Date(timestamp).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })
+      : new Date(timestamp).toLocaleTimeString();
   return (
     <ReactECharts
       style={{ height: 320 }}
@@ -22,15 +29,16 @@ export function LineChart({
         backgroundColor: "transparent",
         title: { text: title, textStyle: { color: "#1f2937", fontSize: 16 } },
         tooltip: { trigger: "axis" },
-        grid: { left: 36, right: 20, top: 48, bottom: 36 },
+        grid: { left: multiDay ? 64 : 36, right: 20, top: 48, bottom: 36 },
         xAxis: {
           type: "category",
-          data: data.map((point) => new Date(point.timestamp).toLocaleTimeString()),
+          data: data.map((point) => label(point.timestamp)),
           boundaryGap: false,
           axisLine: { lineStyle: { color: "#cbd5e1" } }
         },
         yAxis: {
           type: "value",
+          scale: multiDay,
           name: yAxisLabel,
           axisLine: { lineStyle: { color: "#cbd5e1" } },
           splitLine: { lineStyle: { color: "#e2e8f0" } }

@@ -1,0 +1,206 @@
+import { fetchApi } from "./api";
+
+/** Shapes of /api/stocks and /api/follow (see server/src/services/stocksService.ts). */
+
+export type AgentStatus = {
+  status: string;
+  reportedStatus: string;
+  lastTickAt: string | null;
+  ageSeconds: number | null;
+  error: string | null;
+};
+
+export type AccountSummary = {
+  equity: number;
+  cash: number;
+  startingCash: number;
+  positionsValue: number;
+  totalReturn: number;
+  totalReturnPct: number;
+  dayChange?: number;
+  dayChangePct?: number;
+  realizedPnl: number;
+  closedTrades: number;
+  winRate: number;
+};
+
+export type StockPosition = {
+  symbol: string;
+  sleeve: string;
+  book: string;
+  quantity: number;
+  avgPrice: number;
+  lastPrice: number;
+  marketValue: number;
+  unrealizedPnl: number;
+  unrealizedPct: number;
+  stopPrice: number | null;
+  openedAt: string | null;
+  reason: string;
+};
+
+export type StocksPayload = {
+  available: boolean;
+  generatedAt: string;
+  agent: AgentStatus;
+  lastReviewAt: string | null;
+  symbolsReviewed: number;
+  regime: string | null;
+  account: AccountSummary | null;
+  sleeves: Array<{
+    name: string;
+    book: string;
+    targetWeight: number | null;
+    value: number;
+    closedTrades: number;
+    winRate: number | null;
+    realizedPnl: number;
+    note: string;
+  }>;
+  positions: StockPosition[];
+  shadowPositions: StockPosition[];
+  equityCurve: Array<{ timestamp: string; value: number }>;
+  decisions: Array<{ id: number; at: string | null; sleeve: string; symbol: string | null; action: string; detail: string }>;
+  watchlist: Array<{
+    symbol: string;
+    name: string | null;
+    price: number;
+    changePct: number | null;
+    verdict: string;
+    reviewedAt: string | null;
+    rsi2: number | null;
+    momentumPct: number | null;
+    momentumRank: number | null;
+    aboveTrend: boolean;
+    newsScore: number | null;
+  }>;
+  closedTrades: Array<{
+    id: number;
+    symbol: string;
+    sleeve: string;
+    book: string;
+    quantity: number;
+    entryPrice: number;
+    exitPrice: number;
+    pnl: number;
+    pnlPct: number;
+    openedAt: string | null;
+    closedAt: string | null;
+    reason: string;
+  }>;
+  news: Array<{ symbol: string; title: string; link: string | null; sentiment: number | null; publishedAt: string | null }>;
+};
+
+export type FollowPayload = {
+  available: boolean;
+  generatedAt: string;
+  agent: AgentStatus;
+  lastAccountReviewAt: string | null;
+  lastTradeCheckAt: string | null;
+  reviewSummary: { reviewed: number; bots: number; following: number } | null;
+  account: AccountSummary | null;
+  accounts: Array<{
+    wallet: string;
+    name: string;
+    profileUrl: string;
+    pnlMonth: number;
+    volumeMonth: number;
+    pnlAllTime: number | null;
+    edgePct: number | null;
+    botScore: number;
+    botLabel: string;
+    style: string;
+    evidence: string[];
+    tradesPerDay: number | null;
+    followed: boolean;
+    followReason: string;
+    reviewedAt: string | null;
+    lastTradeAt: string | null;
+    copiedTrades: number;
+    copiedPnl: number;
+  }>;
+  positions: Array<{
+    tokenId: string;
+    title: string;
+    outcome: string;
+    followedAccount: string;
+    quantity: number;
+    avgPrice: number;
+    theirPrice: number | null;
+    lastPrice: number;
+    marketValue: number;
+    unrealizedPnl: number;
+    openedAt: string | null;
+    markedAt: string | null;
+  }>;
+  signals: Array<{
+    id: number;
+    account: string;
+    seenAt: string | null;
+    tradedAt: string | null;
+    side: string;
+    title: string;
+    outcome: string;
+    price: number;
+    usd: number;
+    decision: string;
+    reason: string;
+  }>;
+  reviews: Array<{ id: number; at: string | null; kind: string; detail: string }>;
+  closedTrades: Array<{
+    id: number;
+    title: string;
+    outcome: string;
+    followedAccount: string;
+    entryPrice: number;
+    exitPrice: number;
+    pnl: number;
+    pnlPct: number;
+    closedAt: string | null;
+    reason: string;
+  }>;
+  equityCurve: Array<{ timestamp: string; value: number }>;
+};
+
+export async function getStocks() {
+  return fetchApi<StocksPayload>("/api/stocks");
+}
+
+export async function getFollow() {
+  return fetchApi<FollowPayload>("/api/follow");
+}
+
+export function signedMoney(value: number, digits = 0): string {
+  const abs = Math.abs(value || 0).toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits });
+  return `${value < 0 ? "-" : "+"}$${abs}`;
+}
+
+export function signedPercent(value: number, digits = 2): string {
+  return `${value < 0 ? "" : "+"}${(value || 0).toFixed(digits)}%`;
+}
+
+export function shortTime(value: string | null | undefined): string {
+  if (!value) {
+    return "never";
+  }
+  return new Date(value).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+}
+
+/** Plain-language agent state for the status badge. */
+export function describeAgent(agent: AgentStatus): { label: string; tone: "positive" | "warning" | "negative" | "neutral" } {
+  switch (agent.status) {
+    case "trading":
+    case "running":
+      return { label: "Agent running", tone: "positive" };
+    case "market_closed":
+      return { label: "Agent running - market closed", tone: "neutral" };
+    case "halted":
+      return { label: "Agent paused new buys (daily loss limit)", tone: "warning" };
+    case "error":
+      return { label: "Agent hit an error", tone: "negative" };
+    case "never_started":
+      return { label: "Agent not started", tone: "warning" };
+    default:
+      return { label: "Agent stopped", tone: "negative" };
+  }
+}

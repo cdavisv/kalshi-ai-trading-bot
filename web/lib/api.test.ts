@@ -74,4 +74,52 @@ describe("fetchApi", () => {
     );
     expect(isNextDynamicServerUsageError(dynamicUsageError)).toBe(true);
   });
+
+  describe("GET cache policy", () => {
+    function stubFetch() {
+      const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) =>
+        new Response("{}", { status: 200 })
+      );
+      vi.stubGlobal("fetch", fetchMock);
+      return fetchMock;
+    }
+
+    it("uses the Next data cache with revalidation on the server", async () => {
+      const fetchMock = stubFetch();
+
+      await fetchApi("/api/dashboard/overview");
+
+      expect(fetchMock.mock.calls[0][1]).toMatchObject({
+        cache: "force-cache",
+        next: { revalidate: 5 }
+      });
+    });
+
+    it("bypasses the cache for paths that back mutation UIs", async () => {
+      const fetchMock = stubFetch();
+
+      for (const path of [
+        "/api/quick-flip",
+        "/api/portfolio",
+        "/api/live-trade/decisions?limit=24"
+      ]) {
+        await fetchApi(path);
+      }
+
+      for (const call of fetchMock.mock.calls) {
+        expect(call[1]).toMatchObject({ cache: "no-store" });
+        expect(call[1]).not.toHaveProperty("next");
+      }
+    });
+
+    it("never force-caches in the browser", async () => {
+      const fetchMock = stubFetch();
+      vi.stubGlobal("window", {});
+
+      await fetchApi("/api/dashboard/overview");
+
+      expect(fetchMock.mock.calls[0][1]).toMatchObject({ cache: "no-store" });
+      expect(fetchMock.mock.calls[0][1]).not.toHaveProperty("next");
+    });
+  });
 });

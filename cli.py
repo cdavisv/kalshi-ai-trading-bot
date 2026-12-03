@@ -676,6 +676,21 @@ def _run_safe_compounder(
     async def _run():
         client = KalshiClient()
         try:
+            if live_mode:
+                from src.utils.live_enable_preflight import (
+                    LiveEnablePreflightError,
+                    ensure_live_enable_preflight_passes,
+                    render_live_enable_preflight_report,
+                )
+
+                try:
+                    await ensure_live_enable_preflight_passes(
+                        live_order_requested=True,
+                        refresh_calibration=False,
+                    )
+                except LiveEnablePreflightError as exc:
+                    print(render_live_enable_preflight_report(exc.report))
+                    return None
             # SafeCompounder has no explicit shadow execution hooks yet, so shadow
             # mode must remain paper-style dry-run semantics.
             compounder = SafeCompounder(client=client, dry_run=not live_mode)
@@ -1477,6 +1492,34 @@ def cmd_weather_scan(args: argparse.Namespace) -> None:
     asyncio.run(_run())
 
 
+def cmd_weather_scan_readiness(args: argparse.Namespace) -> None:
+    """Show whether WEATHER_SCAN_LIVE is ready to enable."""
+
+    async def _run() -> None:
+        import json
+        from contextlib import redirect_stdout
+
+        from src.jobs.weather_scan_readiness import (
+            evaluate_weather_scan_live_readiness,
+            format_weather_scan_readiness_report,
+        )
+
+        if getattr(args, "json", False):
+            with redirect_stdout(sys.stderr):
+                report = await evaluate_weather_scan_live_readiness(
+                    refresh_calibration=not bool(getattr(args, "no_refresh", False))
+                )
+            print(json.dumps(report.to_dict(), indent=2, default=str))
+            return
+
+        report = await evaluate_weather_scan_live_readiness(
+            refresh_calibration=not bool(getattr(args, "no_refresh", False))
+        )
+        print(format_weather_scan_readiness_report(report))
+
+    asyncio.run(_run())
+
+
 def cmd_backfill_results(args: argparse.Namespace) -> None:
     """Backfill settlement results for snapshotted markets."""
 
@@ -1739,6 +1782,121 @@ def cmd_safety_status(args: argparse.Namespace) -> None:
     asyncio.run(_status())
 
 
+def cmd_rollout_readiness(args: argparse.Namespace) -> None:
+    """Show readiness evidence for the June 19 EV-gate rollout flags."""
+
+    async def _run() -> None:
+        import contextlib
+        import io
+        import json
+
+        from src.utils.database import DatabaseManager
+        from src.utils.rollout_readiness import (
+            build_rollout_readiness_report,
+            render_rollout_readiness_report,
+        )
+
+        async def _build_report():
+            db = DatabaseManager()
+            await db.initialize()
+            return await build_rollout_readiness_report(
+                db,
+                strategy=str(getattr(args, "strategy", "live_trade") or "live_trade"),
+                recent_days=max(1, int(getattr(args, "days", 7) or 7)),
+                calibration_limit=max(
+                    1, int(getattr(args, "calibration_limit", 500) or 500)
+                ),
+                refresh_calibration=bool(getattr(args, "refresh_calibration", False)),
+            )
+
+        if bool(getattr(args, "json", False)):
+            with contextlib.redirect_stdout(io.StringIO()):
+                report = await _build_report()
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            report = await _build_report()
+            print(render_rollout_readiness_report(report))
+
+    asyncio.run(_run())
+
+
+def cmd_live_enable_preflight(args: argparse.Namespace) -> None:
+    """Check every readiness report needed before live trading is enabled."""
+
+    async def _run() -> int:
+        import contextlib
+        import io
+        import json
+
+        from src.utils.live_enable_preflight import (
+            evaluate_live_enable_preflight,
+            render_live_enable_preflight_report,
+        )
+
+        async def _build_report():
+            return await evaluate_live_enable_preflight(
+                live_order_requested=bool(getattr(args, "live_order", False)),
+                refresh_calibration=not bool(getattr(args, "no_refresh", False)),
+                rollout_recent_days=max(1, int(getattr(args, "days", 7) or 7)),
+                rollout_calibration_limit=max(
+                    1, int(getattr(args, "calibration_limit", 500) or 500)
+                ),
+            )
+
+        if bool(getattr(args, "json", False)):
+            with contextlib.redirect_stdout(io.StringIO()):
+                report = await _build_report()
+            print(json.dumps(report.to_dict(), indent=2, sort_keys=True, default=str))
+        else:
+            report = await _build_report()
+            print(render_live_enable_preflight_report(report))
+
+        if report.ready or bool(getattr(args, "warn_only", False)):
+            return 0
+        return 1
+
+    exit_code = asyncio.run(_run())
+    if exit_code:
+        sys.exit(exit_code)
+
+
+def cmd_compare_gates(args: argparse.Namespace) -> None:
+    """Replay recent BUY intents through legacy and canonical decide gates."""
+
+    async def _run() -> None:
+        import contextlib
+        import io
+        import json
+
+        from src.utils.database import DatabaseManager
+        from src.utils.gate_comparison import (
+            build_gate_comparison_report,
+            render_gate_comparison_report,
+        )
+
+        async def _build_report():
+            db_path = getattr(args, "db_path", None)
+            db = DatabaseManager(db_path=str(db_path)) if db_path else DatabaseManager()
+            await db.initialize()
+            return await build_gate_comparison_report(
+                db,
+                limit=max(1, int(getattr(args, "limit", 50) or 50)),
+                days=max(1, int(getattr(args, "days", 14) or 14)),
+                strategy=str(getattr(args, "strategy", "all") or "all"),
+                step=getattr(args, "step", None),
+            )
+
+        if bool(getattr(args, "json", False)):
+            with contextlib.redirect_stdout(io.StringIO()):
+                report = await _build_report()
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            report = await _build_report()
+            print(render_gate_comparison_report(report))
+
+    asyncio.run(_run())
+
+
 # ---------------------------------------------------------------------------
 # Argument parser
 # ---------------------------------------------------------------------------
@@ -1769,7 +1927,11 @@ def build_parser() -> argparse.ArgumentParser:
             "  python cli.py mcp                      Run localhost operator API tools\n"
             "  python cli.py explain-market TICKER    Explain contract mechanics\n"
             "  python cli.py scan-arb                 Alert-only Kalshi/Polymarket scan\n"
+            "  python cli.py weather-scan-readiness  Check WEATHER_SCAN_LIVE readiness\n"
             "  python cli.py safety-status            Show blocked execution attempts\n"
+            "  python cli.py rollout-readiness        Show June 19 EV-gate rollout evidence\n"
+            "  python cli.py live-enable-preflight   Check all live-enable readiness gates\n"
+            "  python cli.py compare-gates            Replay decide.py gate changes\n"
             "  python cli.py refresh-calibration      Rebuild settlement calibration rows\n"
         ),
     )
@@ -1989,6 +2151,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_weather_scan.set_defaults(func=cmd_weather_scan)
 
+    # --- weather-scan-readiness ---
+    p_weather_scan_ready = subparsers.add_parser(
+        "weather-scan-readiness",
+        help="Check whether WEATHER_SCAN_LIVE is ready to enable",
+        description=(
+            "Summarize weather_scan decisions and settled results, then make "
+            "a pass/fail recommendation for enabling WEATHER_SCAN_LIVE using "
+            "the thresholds defined in src.jobs.weather_scan_readiness."
+        ),
+    )
+    p_weather_scan_ready.add_argument(
+        "--json", action="store_true", help="Emit machine-readable JSON"
+    )
+    p_weather_scan_ready.add_argument(
+        "--no-refresh",
+        action="store_true",
+        help="Do not rebuild settlement_calibration from trade_logs before checking",
+    )
+    p_weather_scan_ready.set_defaults(func=cmd_weather_scan_readiness)
+
     # --- safety-status ---
     p_safety = subparsers.add_parser(
         "safety-status",
@@ -1997,6 +2179,134 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_safety.add_argument("--limit", type=int, default=20, help="Rows to show")
     p_safety.set_defaults(func=cmd_safety_status)
+
+    # --- rollout-readiness ---
+    p_rollout = subparsers.add_parser(
+        "rollout-readiness",
+        help="Show June 19 EV-gate rollout readiness",
+        description=(
+            "Display the current rollout flag state, market-prior active/fail-closed "
+            "status, and recent shadow-drift plus settlement-calibration evidence."
+        ),
+    )
+    p_rollout.add_argument(
+        "--days",
+        type=int,
+        default=7,
+        help="Recent evidence window in days (default: 7)",
+    )
+    p_rollout.add_argument(
+        "--strategy",
+        default="live_trade",
+        help="Shadow-drift strategy bucket to inspect (default: live_trade; use all for all)",
+    )
+    p_rollout.add_argument(
+        "--calibration-limit",
+        type=int,
+        default=500,
+        help="Most recent calibration rows to score (default: 500)",
+    )
+    p_rollout.add_argument(
+        "--refresh-calibration",
+        action="store_true",
+        help="Rebuild settlement_calibration from trade_logs before rendering",
+    )
+    p_rollout.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit dashboard-friendly JSON instead of text",
+    )
+    p_rollout.set_defaults(func=cmd_rollout_readiness)
+
+    # --- live-enable-preflight ---
+    p_live_preflight = subparsers.add_parser(
+        "live-enable-preflight",
+        help="Check all readiness reports required before live trading",
+        description=(
+            "Run weather-scan-readiness and rollout-readiness as one live-enable "
+            "preflight. The command exits non-zero when readiness is not passing "
+            "unless --warn-only is supplied."
+        ),
+    )
+    p_live_preflight.add_argument(
+        "--days",
+        type=int,
+        default=7,
+        help="Recent rollout evidence window in days (default: 7)",
+    )
+    p_live_preflight.add_argument(
+        "--calibration-limit",
+        type=int,
+        default=500,
+        help="Most recent rollout calibration rows to score (default: 500)",
+    )
+    p_live_preflight.add_argument(
+        "--no-refresh",
+        action="store_true",
+        help="Do not rebuild settlement_calibration before checking weather readiness",
+    )
+    p_live_preflight.add_argument(
+        "--live-order",
+        action="store_true",
+        help="Evaluate as though a live order path is actively requesting execution",
+    )
+    p_live_preflight.add_argument(
+        "--warn-only",
+        action="store_true",
+        help="Print the warning/failure banner but exit 0",
+    )
+    p_live_preflight.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON instead of text",
+    )
+    p_live_preflight.set_defaults(func=cmd_live_enable_preflight)
+
+    # --- compare-gates ---
+    p_compare = subparsers.add_parser(
+        "compare-gates",
+        help="Replay recent BUY intents through legacy and canonical decide gates",
+        description=(
+            "Compare the current decide.py EdgeFilter gate with the canonical "
+            "evaluate_trade_intent path used when DECIDE_USE_CANONICAL_GATE is "
+            "enabled. Uses persisted live_trade_decisions rows with fair "
+            "probabilities, so it does not spend LLM/API calls."
+        ),
+    )
+    p_compare.add_argument(
+        "--days",
+        type=int,
+        default=14,
+        help="Recent persisted-input window in days (default: 14)",
+    )
+    p_compare.add_argument(
+        "--limit",
+        type=int,
+        default=50,
+        help="Compatible BUY intents to compare (default: 50)",
+    )
+    p_compare.add_argument(
+        "--strategy",
+        default="all",
+        help=(
+            "Strategy bucket to inspect (default: all; use directional_trading "
+            "for decide.py-only shadow evidence)"
+        ),
+    )
+    p_compare.add_argument(
+        "--step",
+        help="Optional live_trade_decisions step filter, e.g. decision",
+    )
+    p_compare.add_argument(
+        "--db-path",
+        help="SQLite database path (default: trading_system.db)",
+    )
+    p_compare.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON instead of text",
+    )
+    p_compare.set_defaults(func=cmd_compare_gates)
 
     # --- refresh-calibration ---
     p_calib = subparsers.add_parser(
@@ -2046,6 +2356,17 @@ def build_parser() -> argparse.ArgumentParser:
 # ---------------------------------------------------------------------------
 
 def main() -> None:
+    # `python cli.py stocks ...` and `python cli.py follow ...` are separate
+    # paper-only tools with their own argument parsers.
+    if len(sys.argv) > 1 and sys.argv[1] == "stocks":
+        from src.stocks.cli import main as stocks_main
+
+        raise SystemExit(stocks_main(sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1] == "follow":
+        from src.follow.cli import main as follow_main
+
+        raise SystemExit(follow_main(sys.argv[2:]))
+
     parser = build_parser()
     args = parser.parse_args()
     args.func(args)

@@ -940,6 +940,30 @@ describe("live-trade feedback acceptance", () => {
           \`);
 
           for (let index = 1; index <= 30; index += 1) {
+            const payloadJson =
+              index === 30
+                ? JSON.stringify({
+                    market: { yesPrice: 0.51 },
+                    gate_snapshot: {
+                      fair_yes_probability: 0.66,
+                      market_yes_prior: 0.54,
+                      market_prior_segment: 'short',
+                      net_edge: 0.041,
+                      disagreement_edge_padding: 0.006,
+                      effective_min_net_edge: 0.03,
+                      weather_model: {
+                        weather_model_yes_probability: 0.7,
+                        pool_weight: 0.45
+                      },
+                      sports_model: {
+                        sportsbook_yes_probability: 0.57
+                      },
+                      cross_market_model: {
+                        polymarket_yes_probability: 0.61
+                      }
+                    }
+                  })
+                : '{"market":{"yesPrice":0.51}}';
             insert.run(
               new Date(Date.UTC(2026, 3, 24, 0, index, 0)).toISOString(),
               'run-' + index,
@@ -960,7 +984,7 @@ describe("live-trade feedback acceptance", () => {
               0,
               'Decision row ' + index,
               'Reason ' + index,
-              '{"market":{"yesPrice":0.51}}'
+              payloadJson
             );
           }
 
@@ -994,7 +1018,25 @@ describe("live-trade feedback acceptance", () => {
     expect(result.body.decisions).toHaveLength(24);
     expect(result.body.decisions[0]).toMatchObject({
       id: "30",
-      runId: "run-30"
+      runId: "run-30",
+      gateSnapshot: {
+        fairYesProbability: 0.66,
+        marketYesPrior: 0.54,
+        marketPriorSegment: "short",
+        netEdge: 0.041,
+        disagreementEdgePadding: 0.006,
+        effectiveMinNetEdge: 0.03,
+        weatherModel: {
+          weather_model_yes_probability: 0.7,
+          pool_weight: 0.45
+        },
+        sportsModel: {
+          sportsbook_yes_probability: 0.57
+        },
+        crossMarketModel: {
+          polymarket_yes_probability: 0.61
+        }
+      }
     });
     expect(result.body.decisions.at(-1)).toMatchObject({
       id: "7",

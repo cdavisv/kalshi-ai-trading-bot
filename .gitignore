@@ -240,3 +240,6 @@ secrets.yaml
 *.key
 .env*
 votehub-firebase-runtime-config.js
+
+# Stock agent caches
+data/stocks_cache/

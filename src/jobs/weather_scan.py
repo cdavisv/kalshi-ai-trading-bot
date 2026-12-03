@@ -276,6 +276,31 @@ async def _persist_candidates(
             logger.debug("Failed to persist scan candidate", error=str(exc))
 
 
+async def _current_position_exposures(db_manager) -> Dict[str, float]:
+    """Best-effort ``{market_id: dollars deployed}`` map of all open positions."""
+    getter = getattr(db_manager, "get_open_positions", None)
+    if not callable(getter):
+        return {}
+    try:
+        positions = await getter()
+    except Exception as exc:
+        logger.warning("Could not load open positions for exposure caps", error=str(exc))
+        return {}
+    exposures: Dict[str, float] = {}
+    for position in positions or []:
+        market_id = str(getattr(position, "market_id", "") or "")
+        if not market_id:
+            continue
+        cost = float(getattr(position, "contracts_cost", 0.0) or 0.0)
+        if cost <= 0:
+            cost = (
+                float(getattr(position, "quantity", 0.0) or 0.0)
+                * float(getattr(position, "entry_price", 0.0) or 0.0)
+            ) + max(float(getattr(position, "entry_fee", 0.0) or 0.0), 0.0)
+        exposures[market_id] = exposures.get(market_id, 0.0) + max(cost, 0.0)
+    return exposures
+
+
 async def _execute_candidate(
     *,
     db_manager,
@@ -289,6 +314,37 @@ async def _execute_candidate(
     from src.utils.database import Market as MarketRecord, Position
     from src.utils.kalshi_normalization import get_balance_dollars, get_market_prices
     from src.utils.probability_engine import evaluate_trade_intent, kelly_fraction
+
+    # Sanity guards before any pricing. The forecast model has no validated
+    # track record against settlements, and the market for a same-day
+    # temperature bucket often knows the station's actual reading before the
+    # model's gridded data does. So:
+    #   * do not buy near-worthless or near-certain contracts, where one tick
+    #     and the fee dominate and the model's tail estimates are least reliable;
+    #   * when the model claims far more than the price implies, treat that as
+    #     a probable data problem rather than a huge edge.
+    min_entry = float(getattr(settings.weather, "scan_min_entry_price", 0.05) or 0.0)
+    max_entry = float(getattr(settings.weather, "scan_max_entry_price", 0.95) or 1.0)
+    if not (min_entry <= candidate.entry_price <= max_entry):
+        logger.info(
+            "Weather-scan price-band guard refused candidate",
+            market_ticker=candidate.market_ticker,
+            entry_price=candidate.entry_price,
+        )
+        return False
+    max_disagreement = float(
+        getattr(settings.weather, "scan_max_market_disagreement", 0.35) or 0.0
+    )
+    disagreement = candidate.side_win_probability - candidate.entry_price
+    if max_disagreement > 0 and disagreement > max_disagreement:
+        logger.info(
+            "Weather-scan disagreement guard refused candidate",
+            market_ticker=candidate.market_ticker,
+            model_probability=candidate.side_win_probability,
+            entry_price=candidate.entry_price,
+            disagreement=round(disagreement, 3),
+        )
+        return False
 
     # Deterministic gate: model probability blended with the market mid at a
     # weight scaled by estimate quality (the calibration shrink is trained on
@@ -382,7 +438,12 @@ async def _execute_candidate(
 
     # Portfolio guardrails (category scoring, sector caps, daily loss).
     try:
-        from src.strategies.portfolio_enforcer import PortfolioEnforcer
+        from src.strategies.portfolio_enforcer import (
+            MODE_LIVE,
+            MODE_PAPER,
+            STRATEGY_WEATHER_SCAN,
+            PortfolioEnforcer,
+        )
 
         enforcer = PortfolioEnforcer(
             getattr(db_manager, "db_path", "trading_system.db"),
@@ -395,11 +456,50 @@ async def _execute_candidate(
             ),
         )
         await enforcer.initialize()
+        # Without the exposure map the sector / per-event / portfolio-usage
+        # caps are skipped, and without a strategy tag so is the daily-loss
+        # budget.
+        current_positions = await _current_position_exposures(db_manager)
+
+        # Size DOWN to the largest amount the size caps allow rather than
+        # letting the enforcer reject a Kelly-capped (i.e. strongest)
+        # candidate outright because a lower category cap applies.
+        allowed_amount = await enforcer.max_allowed_amount(
+            ticker=candidate.market_ticker,
+            title=candidate.title,
+            current_positions=current_positions or None,
+        )
+        if (
+            allowed_amount is not None
+            and allowed_amount > 0
+            and quantity * candidate.entry_price > allowed_amount
+        ):
+            reduced_quantity = int((allowed_amount + 1e-9) // candidate.entry_price)
+            if reduced_quantity < 1:
+                logger.info(
+                    "Weather-scan size cap leaves less than one contract; skipping",
+                    market_ticker=candidate.market_ticker,
+                    allowed_amount=allowed_amount,
+                    entry_price=candidate.entry_price,
+                )
+                return False
+            logger.info(
+                "Weather-scan candidate sized down to the enforcer cap",
+                market_ticker=candidate.market_ticker,
+                kelly_quantity=quantity,
+                quantity=reduced_quantity,
+                allowed_amount=allowed_amount,
+            )
+            quantity = reduced_quantity
+
         allowed, reason = await enforcer.check_trade(
             ticker=candidate.market_ticker,
             side=candidate.side.lower(),
             amount=quantity * candidate.entry_price,
             title=candidate.title,
+            current_positions=current_positions or None,
+            strategy=STRATEGY_WEATHER_SCAN,
+            mode=MODE_LIVE if live_mode else MODE_PAPER,
         )
         if not allowed:
             logger.info(
@@ -492,15 +592,17 @@ async def run_weather_scan(
     *,
     db_manager=None,
     kalshi_client=None,
-    execute: bool = False,
+    execute: Optional[bool] = None,
 ) -> WeatherScanSummary:
     """
     Scan all configured weather series and return ranked candidates.
 
-    When ``execute`` is True (or WEATHER_SCAN_TRADE_ENABLED), candidates are
-    run through the EV gate + portfolio guardrails and opened as positions —
-    paper by default; live only when LIVE_TRADING_ENABLED and
-    WEATHER_SCAN_LIVE are both set.
+    ``execute=True`` runs candidates through the EV gate + portfolio guardrails
+    and opens positions (paper by default; live only when LIVE_TRADING_ENABLED
+    and WEATHER_SCAN_LIVE are both set). ``execute=False`` is a pure read-only
+    scan. ``execute=None`` defers to WEATHER_SCAN_TRADE_ENABLED - that is for
+    the scheduled runtime job; the CLI always passes an explicit value so
+    `weather-scan` without `--trade` never opens positions.
     """
     from src.clients.kalshi_client import KalshiClient
     from src.data.weather_adapter import WeatherAdapter
@@ -569,8 +671,10 @@ async def run_weather_scan(
         summary.candidates.sort(key=lambda c: c.net_edge, reverse=True)
         await _persist_candidates(db_manager, run_id, summary.candidates)
 
-        should_execute = execute or bool(
-            getattr(settings.weather, "scan_trade_enabled", False)
+        should_execute = (
+            bool(getattr(settings.weather, "scan_trade_enabled", False))
+            if execute is None
+            else bool(execute)
         )
         if should_execute and summary.candidates:
             live_mode = bool(

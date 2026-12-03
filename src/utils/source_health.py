@@ -47,6 +47,7 @@ from typing import Any, Dict, Iterable, Iterator, Mapping, Optional
 # context is the only one in this category today.
 RESEARCH_PAYLOAD_DEFAULTS: Dict[str, tuple[str, str]] = {
     "bitcoin_context": ("crypto", "coingecko.simple-price"),
+    "cross_market_context": ("cross_market", "polymarket.gamma"),
     "news": ("news", "rss-aggregator"),
 }
 
@@ -59,6 +60,7 @@ RESEARCH_PAYLOAD_ADAPTER_KEYS: tuple[str, ...] = (
     "bitcoin_context",
     "macro_context",
     "weather_context",
+    "cross_market_context",
     "news",
 )
 

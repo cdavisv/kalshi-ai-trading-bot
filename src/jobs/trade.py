@@ -248,14 +248,35 @@ async def _fallback_legacy_trading(
                 )
                 
                 if position:
-                    # Execute position
-                    success = await execute_position(
-                        position=position,
-                        live_mode=live_mode,
-                        shadow_mode=shadow_mode,
-                        db_manager=db_manager,
-                        kalshi_client=kalshi_client,
-                    )
+                    # make_decision_for_market returns an unsaved Position.
+                    # Persist it first so execution can attach the fill to a
+                    # real row (UPDATE ... WHERE id = NULL is a silent no-op),
+                    # and void that row if the entry does not fill.
+                    if position.id is None:
+                        position.id = await db_manager.add_position(position)
+                        if position.id is None:
+                            logger.info(
+                                f"Legacy: position already exists for {market.market_id} "
+                                f"{position.side}; skipping"
+                            )
+                            continue
+                    try:
+                        success = await execute_position(
+                            position=position,
+                            live_mode=live_mode,
+                            shadow_mode=shadow_mode,
+                            db_manager=db_manager,
+                            kalshi_client=kalshi_client,
+                        )
+                    except Exception:
+                        # A fill is recorded on the position (entry_order_id)
+                        # before anything else can raise; only void rows that
+                        # never got one.
+                        if not position.entry_order_id:
+                            await db_manager.update_position_status(position.id, "voided")
+                        raise
+                    if not success:
+                        await db_manager.update_position_status(position.id, "voided")
                     if success:
                         positions_created += 1
                         total_exposure += position.entry_price * position.quantity

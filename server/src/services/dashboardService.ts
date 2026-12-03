@@ -5,6 +5,7 @@ import { z } from "zod";
 import {
   clearPaperTradingData,
   clearAllData,
+  countOpenLivePositions,
   getDailyAiCost,
   getCalibrationSummary,
   getLiveTradeDecisionById,
@@ -774,47 +775,69 @@ const QUICK_FLIP_CONFIG_ENV_BINDINGS: Array<{
   { payloadKey: "stopLossPct", envKey: "QUICK_FLIP_STOP_LOSS_PCT", numeric: true }
 ];
 
+// Bounds mirror src/config/settings.py: fraction/price fields live in [0, 1],
+// and every setting Python reads with int(os.getenv(...)) must be an integer
+// (a float there crashes the bot at import).
+const quickFlipFraction = () => z.number().finite().min(0).max(1).optional();
+const quickFlipInt = (min: number, max: number) =>
+  z.number().finite().int().min(min).max(max).optional();
+const QUICK_FLIP_MAX_SECONDS = 7 * 24 * 60 * 60;
+
 const quickFlipConfigUpdatePayloadSchema = z
   .object({
     enabled: z.boolean().optional(),
     liveEnabled: z.boolean().optional(),
+    confirmLive: z.boolean().optional(),
     disableAi: z.boolean().optional(),
-    allocation: z.number().nonnegative().finite().optional(),
-    maxMarketChecks: z.number().nonnegative().finite().optional(),
-    targetOpportunityBuffer: z.number().nonnegative().finite().optional(),
-    minEntryPrice: z.number().nonnegative().finite().optional(),
-    maxEntryPrice: z.number().nonnegative().finite().optional(),
-    minProfitMargin: z.number().nonnegative().finite().optional(),
-    maxPositionSize: z.number().nonnegative().finite().optional(),
-    maxConcurrentPositions: z.number().nonnegative().finite().optional(),
-    capitalPerTrade: z.number().nonnegative().finite().optional(),
-    dailyLossBudgetPct: z.number().nonnegative().finite().optional(),
-    maxOpenPositions: z.number().nonnegative().finite().optional(),
-    maxTradesPerHour: z.number().nonnegative().finite().optional(),
-    confidenceThreshold: z.number().nonnegative().finite().optional(),
-    maxHoldMinutes: z.number().nonnegative().finite().optional(),
-    minMarketVolume: z.number().nonnegative().finite().optional(),
-    maxHoursToExpiry: z.number().nonnegative().finite().optional(),
-    maxBidAskSpread: z.number().nonnegative().finite().optional(),
-    minTopOfBookSize: z.number().nonnegative().finite().optional(),
-    minNetProfit: z.number().nonnegative().finite().optional(),
-    minNetRoi: z.number().nonnegative().finite().optional(),
-    maxTargetVsRecentTradeGap: z.number().nonnegative().finite().optional(),
-    minRecentRangeTicks: z.number().nonnegative().finite().optional(),
-    minRecentPricePosition: z.number().nonnegative().finite().optional(),
-    maxEntryVsRecentLastGap: z.number().nonnegative().finite().optional(),
-    recentTradeWindowSeconds: z.number().nonnegative().finite().optional(),
-    minRecentTradeCount: z.number().nonnegative().finite().optional(),
-    makerEntryTimeoutSeconds: z.number().nonnegative().finite().optional(),
-    makerEntryPollSeconds: z.number().nonnegative().finite().optional(),
-    makerEntryRepriceSeconds: z.number().nonnegative().finite().optional(),
-    dynamicExitRepriceSeconds: z.number().nonnegative().finite().optional(),
-    stopLossPct: z.number().nonnegative().finite().optional()
+    allocation: quickFlipFraction(),
+    maxMarketChecks: quickFlipInt(1, 10_000),
+    targetOpportunityBuffer: quickFlipInt(1, 1_000),
+    minEntryPrice: quickFlipFraction(),
+    maxEntryPrice: quickFlipFraction(),
+    minProfitMargin: z.number().finite().min(0).max(10).optional(),
+    maxPositionSize: quickFlipInt(0, 100_000),
+    maxConcurrentPositions: quickFlipInt(0, 1_000),
+    capitalPerTrade: z.number().finite().min(0).max(1_000_000).optional(),
+    dailyLossBudgetPct: quickFlipFraction(),
+    maxOpenPositions: quickFlipInt(0, 1_000),
+    maxTradesPerHour: quickFlipInt(0, 10_000),
+    confidenceThreshold: quickFlipFraction(),
+    maxHoldMinutes: quickFlipInt(0, 7 * 24 * 60),
+    minMarketVolume: quickFlipInt(0, 1_000_000_000),
+    maxHoursToExpiry: quickFlipInt(1, 24 * 365),
+    maxBidAskSpread: quickFlipFraction(),
+    minTopOfBookSize: quickFlipInt(1, 1_000_000),
+    minNetProfit: z.number().finite().min(0).max(1_000_000).optional(),
+    minNetRoi: quickFlipFraction(),
+    maxTargetVsRecentTradeGap: quickFlipFraction(),
+    minRecentRangeTicks: quickFlipInt(0, 100),
+    minRecentPricePosition: quickFlipFraction(),
+    maxEntryVsRecentLastGap: quickFlipFraction(),
+    recentTradeWindowSeconds: quickFlipInt(1, QUICK_FLIP_MAX_SECONDS),
+    minRecentTradeCount: quickFlipInt(0, 100_000),
+    makerEntryTimeoutSeconds: quickFlipInt(1, QUICK_FLIP_MAX_SECONDS),
+    makerEntryPollSeconds: quickFlipInt(1, 3_600),
+    makerEntryRepriceSeconds: quickFlipInt(1, QUICK_FLIP_MAX_SECONDS),
+    dynamicExitRepriceSeconds: quickFlipInt(1, QUICK_FLIP_MAX_SECONDS),
+    stopLossPct: quickFlipFraction()
   })
   .strict()
-  .refine((value) => Object.keys(value).length > 0, {
-    message: "Provide at least one quick-flip configuration value"
-  });
+  .refine(
+    (value) => Object.keys(value).some((key) => key !== "confirmLive"),
+    {
+      message: "Provide at least one quick-flip configuration value"
+    }
+  )
+  .refine(
+    (value) =>
+      value.minEntryPrice === undefined ||
+      value.maxEntryPrice === undefined ||
+      value.minEntryPrice <= value.maxEntryPrice,
+    {
+      path: ["minEntryPrice"],
+      message: "must not exceed maxEntryPrice"
+    }
+  );
 
 function getQuickFlipEnvFilePath(): string {
   return path.join(serverConfig.rootDir, ".env");
@@ -904,6 +927,20 @@ export function updateQuickFlipConfigPayload(
   }
 
   const parsedPayload = parsedPayloadResult.data;
+  const liveCurrentlyEnabled = getQuickFlipConfigVisibility().liveEnabled === true;
+  if (
+    parsedPayload.liveEnabled === true &&
+    !liveCurrentlyEnabled &&
+    parsedPayload.confirmLive !== true
+  ) {
+    return {
+      ok: false,
+      message:
+        "Invalid quick-flip config payload: enabling live quick flip requires confirmLive: true.",
+      config: getQuickFlipConfigVisibility()
+    };
+  }
+
   const updates = buildQuickFlipEnvUpdates(parsedPayload);
 
   if (updates.size === 0) {
@@ -918,7 +955,7 @@ export function updateQuickFlipConfigPayload(
     writeQuickFlipEnvFile(updates);
     return {
       ok: true,
-      message: "Quick-flip config has been saved to .env and applied to runtime.",
+      message: "Quick-flip config was saved to .env. The trading bot reads .env at startup, so changes take effect on the next bot restart.",
       config: getQuickFlipConfigVisibility()
     };
   } catch (error) {
@@ -1223,6 +1260,29 @@ export function clearAllDataPayload(): AllDataResetPayload {
   const runtime = getLiveTradeRuntimeVisibility(runtimeState);
   const generatedAt = new Date().toISOString();
 
+  const blockedReason =
+    runtime.live === true
+      ? "live_runtime"
+      : countOpenLivePositions() > 0
+        ? "open_live_positions"
+        : null;
+  if (blockedReason) {
+    return {
+      ok: false,
+      generatedAt,
+      runtime,
+      blockedReason,
+      message:
+        blockedReason === "live_runtime"
+          ? "Data was not cleared because the runtime is in live mode. Switch the bot to paper mode first."
+          : "Data was not cleared because open live positions exist. Close or reconcile them first.",
+      cleared: {
+        totalRowsDeleted: 0,
+        tables: []
+      }
+    };
+  }
+
   try {
     const cleared = clearAllData();
     return {
@@ -1230,7 +1290,7 @@ export function clearAllDataPayload(): AllDataResetPayload {
       generatedAt,
       runtime,
       message:
-        "All tracked dashboard data and telemetry have been cleared.",
+        "All tracked dashboard data and telemetry have been cleared. The market snapshot archive and settlement/calibration history were kept.",
       cleared: {
         totalRowsDeleted: cleared.totalRowsDeleted,
         tables: cleared.tableRowsDeleted
@@ -1579,7 +1639,15 @@ export async function getLiveTradePayload(query?: {
     )
   };
 
-  const bridgePayload = await getBridgeLiveTradeEvents(filters);
+  let bridgeError: string | null = null;
+  const bridgePayload = await getBridgeLiveTradeEvents(filters).catch((error: unknown) => {
+    bridgeError = `Live-trade bridge unavailable: ${
+      error instanceof Error ? error.message : String(error)
+    }`;
+    return { generated_at: null, events: [] } as unknown as Awaited<
+      ReturnType<typeof getBridgeLiveTradeEvents>
+    >;
+  });
   const events = bridgePayload.events ?? [];
   const latestAnalysisByEvent = new Map(
     events.map((event) => [
@@ -1630,6 +1698,7 @@ export async function getLiveTradePayload(query?: {
     liveBtc: shouldLoadBitcoin ? await getBitcoinSnapshot().catch(() => null) : null,
     runtime: getLiveTradeRuntimeVisibility(runtimeState),
     decisionFeed,
+    bridgeError,
     events: events.map((event) => ({
       ...event,
       latestAnalysis: latestAnalysisByEvent.get(event.event_ticker) ?? null

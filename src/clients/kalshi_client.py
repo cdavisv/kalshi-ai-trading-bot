@@ -27,6 +27,10 @@ class KalshiAPIError(Exception):
     """Custom exception for Kalshi API errors."""
 
 
+class KalshiAmbiguousRequestError(KalshiAPIError):
+    """A non-idempotent request failed in a way that may still have succeeded."""
+
+
 class KalshiClient(TradingLoggerMixin):
     """Async Kalshi client using the docs-native RSA-PSS auth flow."""
 
@@ -105,8 +109,17 @@ class KalshiClient(TradingLoggerMixin):
         params: Optional[Dict[str, Any]] = None,
         json_data: Optional[Dict[str, Any]] = None,
         require_auth: bool = True,
+        idempotent: bool = True,
     ) -> Dict[str, Any]:
-        """Make a Kalshi REST request with retries and optional auth."""
+        """Make a Kalshi REST request with retries and optional auth.
+
+        ``idempotent=False`` (order placement) never blind-retries a failure
+        that may have reached the exchange: a 5xx or a transport error after
+        the request was sent raises ``KalshiAmbiguousRequestError`` at once so
+        the caller can look the order up instead of submitting it twice.
+        Rate limits (429) and connection failures that happen before the
+        request leaves are still retried — those were provably not processed.
+        """
         query_string = urlencode(
             {
                 key: value
@@ -155,6 +168,14 @@ class KalshiClient(TradingLoggerMixin):
             except httpx.HTTPStatusError as exc:
                 last_exception = exc
                 status_code = exc.response.status_code
+                if status_code >= 500 and not idempotent:
+                    error_msg = f"HTTP {status_code}: {exc.response.text}"
+                    self.logger.error(
+                        "Non-idempotent Kalshi request failed ambiguously; not retrying",
+                        endpoint=endpoint,
+                        error=error_msg,
+                    )
+                    raise KalshiAmbiguousRequestError(error_msg) from exc
                 if status_code == 429 or status_code >= 500:
                     sleep_time = self.backoff_factor * (2 ** attempt)
                     self.logger.warning(
@@ -172,6 +193,17 @@ class KalshiClient(TradingLoggerMixin):
                 raise KalshiAPIError(error_msg) from exc
             except Exception as exc:
                 last_exception = exc
+                if not idempotent and not isinstance(
+                    exc, (httpx.ConnectError, httpx.ConnectTimeout)
+                ):
+                    self.logger.error(
+                        "Non-idempotent Kalshi request hit a transport error; not retrying",
+                        endpoint=endpoint,
+                        error=str(exc),
+                    )
+                    raise KalshiAmbiguousRequestError(
+                        f"Transport error on non-idempotent request: {exc!r}"
+                    ) from exc
                 sleep_time = self.backoff_factor * (2 ** attempt)
                 self.logger.warning(
                     "Kalshi API request failed with transport error",
@@ -425,6 +457,21 @@ class KalshiClient(TradingLoggerMixin):
         sell_position_floor: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Place a docs-compatible limit order."""
+        from src.utils.live_enable_preflight import (
+            LiveEnablePreflightError,
+            ensure_live_enable_preflight_passes,
+            render_live_enable_preflight_report,
+        )
+
+        try:
+            await ensure_live_enable_preflight_passes(
+                live_order_requested=True,
+                refresh_calibration=False,
+            )
+        except LiveEnablePreflightError as exc:
+            self.logger.error(render_live_enable_preflight_report(exc.report))
+            raise
+
         normalized_count = format_count_fp(count)
         order_data: Dict[str, Any] = {
             "ticker": ticker,
@@ -461,9 +508,57 @@ class KalshiClient(TradingLoggerMixin):
         if sell_position_floor is not None:
             order_data["sell_position_floor"] = int(sell_position_floor)
 
-        return await self._make_authenticated_request(
-            "POST", "/trade-api/v2/portfolio/orders", json_data=order_data
-        )
+        try:
+            return await self._make_authenticated_request(
+                "POST",
+                "/trade-api/v2/portfolio/orders",
+                json_data=order_data,
+                idempotent=False,
+            )
+        except KalshiAmbiguousRequestError as exc:
+            # The exchange may have accepted the order before the failure.
+            # Resubmitting could double the position and giving up could
+            # orphan a fill, so resolve it by client_order_id instead.
+            existing_order = await self._find_order_by_client_order_id(
+                ticker=ticker, client_order_id=client_order_id
+            )
+            if existing_order is not None:
+                self.logger.warning(
+                    "Order placement failed ambiguously but the order exists on Kalshi",
+                    ticker=ticker,
+                    client_order_id=client_order_id,
+                    order_id=existing_order.get("order_id"),
+                )
+                return {"order": existing_order}
+            raise KalshiAPIError(
+                f"Order placement for {ticker} failed ambiguously and no order with "
+                f"client_order_id {client_order_id} was found: {exc}"
+            ) from exc
+
+    async def _find_order_by_client_order_id(
+        self,
+        *,
+        ticker: str,
+        client_order_id: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Return the order carrying ``client_order_id`` on ``ticker``, if any."""
+        if not client_order_id:
+            return None
+        try:
+            response = await self.get_orders(ticker=ticker, limit=100)
+        except Exception as exc:
+            self.logger.error(
+                "Could not look up order after ambiguous placement failure",
+                ticker=ticker,
+                client_order_id=client_order_id,
+                error=str(exc),
+            )
+            return None
+        orders = response.get("orders", []) if isinstance(response, dict) else []
+        for order in orders:
+            if isinstance(order, dict) and order.get("client_order_id") == client_order_id:
+                return order
+        return None
 
     async def cancel_order(self, order_id: str) -> Dict[str, Any]:
         """Cancel an order."""

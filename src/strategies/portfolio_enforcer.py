@@ -29,7 +29,7 @@ import asyncio
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import aiosqlite
 
@@ -58,8 +58,9 @@ def _event_root(market_id: str) -> Optional[str]:
 
 STRATEGY_QUICK_FLIP = "quick_flip"
 STRATEGY_LIVE_TRADE = "live_trade"
+STRATEGY_WEATHER_SCAN = "weather_scan"
 STRATEGY_DEFAULT = "default"  # legacy / untagged callers
-KNOWN_STRATEGIES = (STRATEGY_QUICK_FLIP, STRATEGY_LIVE_TRADE)
+KNOWN_STRATEGIES = (STRATEGY_QUICK_FLIP, STRATEGY_LIVE_TRADE, STRATEGY_WEATHER_SCAN)
 LIVE_TRADE_STRATEGY_ALIASES = (
     "directional_trading",
     "portfolio_optimization",
@@ -134,6 +135,16 @@ def _default_limits_for(strategy: str) -> StrategyLimits:
                 or 20
             ),
         )
+    if strategy == STRATEGY_WEATHER_SCAN:
+        # The deterministic weather scan gets its own daily-loss budget (it
+        # previously ran untagged, so no loss budget applied at all). Open
+        # position count and trade rate stay governed by the scan's own
+        # per-cycle limits and the concentration caps.
+        return StrategyLimits(
+            daily_loss_budget_pct=float(
+                getattr(trading, "weather_scan_daily_loss_budget_pct", 0.05) or 0.05
+            ),
+        )
     # Legacy / unknown / None → no per-strategy circuit breakers.
     return StrategyLimits()
 
@@ -206,6 +217,7 @@ class PortfolioEnforcer:
         self.strategy_limits: Dict[str, StrategyLimits] = {
             STRATEGY_QUICK_FLIP: _default_limits_for(STRATEGY_QUICK_FLIP),
             STRATEGY_LIVE_TRADE: _default_limits_for(STRATEGY_LIVE_TRADE),
+            STRATEGY_WEATHER_SCAN: _default_limits_for(STRATEGY_WEATHER_SCAN),
             STRATEGY_DEFAULT: StrategyLimits(),
         }
         if strategy_limits:
@@ -369,35 +381,83 @@ class PortfolioEnforcer:
     # Daily loss / rate / open-position lookups
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _stored_timestamp_to_utc(value: Any) -> Optional[datetime]:
+        """
+        Convert a stored trade/position timestamp to an aware UTC datetime.
+
+        ``trade_logs`` / ``positions`` rows are written with naive LOCAL
+        ``datetime.now()``; comparing those strings against UTC ISO strings
+        shifted every window by the local UTC offset (losses after 16:00
+        Pacific never counted, the hourly cap never fired). A naive value is
+        therefore interpreted as local time; a value that carries an offset
+        is honored as written.
+        """
+        if value is None:
+            return None
+        if isinstance(value, datetime):
+            parsed = value
+        else:
+            text = str(value).strip()
+            if not text:
+                return None
+            if text.endswith("Z"):
+                text = text[:-1] + "+00:00"
+            try:
+                parsed = datetime.fromisoformat(text)
+            except ValueError:
+                return None
+        if parsed.tzinfo is None:
+            parsed = parsed.astimezone()  # naive -> local wall clock
+        return parsed.astimezone(timezone.utc)
+
+    @staticmethod
+    def _coarse_date_floor(moment_utc: datetime) -> str:
+        """Date-only lower bound (2 days of slack) valid for any stored format/offset."""
+        return (moment_utc - timedelta(days=2)).date().isoformat()
+
     async def get_daily_loss(self, strategy: str, on_date: Optional[str] = None) -> float:
         """
         Return cumulative loss (as a positive number) for `strategy` today in UTC.
 
         Reads from trade_logs. Matches on either the canonical bucket name
         (quick_flip / live_trade) or legacy suffixed variants (quick_flip_scalping).
+        The window is the UTC calendar day (the same day the halt state is
+        keyed on); each row's exit timestamp is converted from the convention
+        it was written in (naive local, or offset-aware) before comparing.
         """
         name, strategy_clause, strategy_params = self._strategy_match_params(strategy)
         if name == STRATEGY_DEFAULT:
             return 0.0
         day = on_date or self._today_utc()
-        start_iso = f"{day}T00:00:00"
-        end_iso = f"{day}T23:59:59.999999"
+        try:
+            window_start = datetime.fromisoformat(f"{day}T00:00:00").replace(tzinfo=timezone.utc)
+        except ValueError:
+            return 0.0
+        window_end = window_start + timedelta(days=1)
         try:
             async with aiosqlite.connect(self.db_path) as db:
                 cursor = await db.execute(
                     f"""
-                    SELECT COALESCE(SUM(pnl), 0)
+                    SELECT pnl, exit_timestamp
                     FROM trade_logs
                     WHERE ({strategy_clause})
                       AND exit_timestamp >= ?
-                      AND exit_timestamp <= ?
                     """,
-                    (*strategy_params, start_iso, end_iso),
+                    (*strategy_params, self._coarse_date_floor(window_start)),
                 )
-                row = await cursor.fetchone()
-                total_pnl = float(row[0]) if row and row[0] is not None else 0.0
+                rows = await cursor.fetchall()
         except aiosqlite.OperationalError:
             return 0.0
+        total_pnl = 0.0
+        for pnl, exit_timestamp in rows:
+            exited_at = self._stored_timestamp_to_utc(exit_timestamp)
+            if exited_at is None or not (window_start <= exited_at < window_end):
+                continue
+            try:
+                total_pnl += float(pnl or 0.0)
+            except (TypeError, ValueError):
+                continue
         # Loss is the absolute value of a negative P&L; positive P&L means no loss.
         return max(0.0, -total_pnl)
 
@@ -406,35 +466,43 @@ class PortfolioEnforcer:
         name, strategy_clause, strategy_params = self._strategy_match_params(strategy)
         if name == STRATEGY_DEFAULT:
             return 0
-        cutoff = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=1)
+        coarse_floor = self._coarse_date_floor(cutoff)
         try:
             async with aiosqlite.connect(self.db_path) as db:
                 # Count closed trades (entry in last hour) via trade_logs.
                 cursor = await db.execute(
                     f"""
-                    SELECT COUNT(*)
+                    SELECT entry_timestamp
                     FROM trade_logs
                     WHERE ({strategy_clause})
                       AND entry_timestamp >= ?
                     """,
-                    (*strategy_params, cutoff),
+                    (*strategy_params, coarse_floor),
                 )
-                closed_count = (await cursor.fetchone())[0] or 0
+                closed_rows = await cursor.fetchall()
                 # Plus any currently-open positions entered in the last hour.
                 cursor = await db.execute(
                     f"""
-                    SELECT COUNT(*)
+                    SELECT timestamp
                     FROM positions
                     WHERE ({strategy_clause})
                       AND timestamp >= ?
                       AND status = 'open'
                     """,
-                    (*strategy_params, cutoff),
+                    (*strategy_params, coarse_floor),
                 )
-                open_count = (await cursor.fetchone())[0] or 0
+                open_rows = await cursor.fetchall()
         except aiosqlite.OperationalError:
             return 0
-        return int(closed_count) + int(open_count)
+        # Rows are written naive-local (some carry an offset); convert each
+        # to UTC before comparing with the UTC cutoff.
+        count = 0
+        for (stored,) in (*closed_rows, *open_rows):
+            entered_at = self._stored_timestamp_to_utc(stored)
+            if entered_at is not None and entered_at >= cutoff:
+                count += 1
+        return count
 
     async def get_open_position_count(self, strategy: str) -> int:
         """Count open positions for `strategy`."""
@@ -838,6 +906,57 @@ class PortfolioEnforcer:
             f"Trade allowed (category='{cat}', score={score:.1f}, "
             f"max_alloc={max_alloc*100:.0f}%){suffix}"
         )
+
+    async def max_allowed_amount(
+        self,
+        ticker: str,
+        title: str = "",
+        category: Optional[str] = None,
+        current_positions: Optional[Dict[str, float]] = None,
+    ) -> Optional[float]:
+        """
+        Largest dollar amount that clears every SIZE-based rule in
+        ``check_trade`` (category allocation, max position size, and the
+        sector / per-event / portfolio-usage headroom).
+
+        Lets a caller size a candidate DOWN to what is allowed instead of
+        having ``check_trade`` reject it outright (a candidate sized at its
+        Kelly cap was refused by the lower unproven-category cap, so the
+        strongest candidates were the ones turned away). Returns None when
+        no dollar cap applies (unknown portfolio value) and 0.0 when the
+        category is blocked or there is no headroom. Read-only: it never
+        logs a blocked trade — ``check_trade`` remains the authority.
+        """
+        if self.portfolio_value <= 0:
+            return None
+        cat = category or infer_category(ticker, title)
+        score = await self.scorer.get_score(cat)
+        max_alloc = get_allocation_pct(score)
+        if score < BLOCK_THRESHOLD or max_alloc == 0.0:
+            return 0.0
+
+        caps = [
+            self.portfolio_value * max_alloc,
+            self.portfolio_value * self.max_position_pct,
+        ]
+        if current_positions:
+            sector_exposure = sum(
+                v for k, v in current_positions.items() if infer_category(k) == cat
+            )
+            caps.append(self.portfolio_value * self.max_sector_pct - sector_exposure)
+            if self.max_event_pct < 1.0:
+                root = _event_root(ticker)
+                if root is not None:
+                    event_exposure = sum(
+                        v for k, v in current_positions.items() if _event_root(k) == root
+                    )
+                    caps.append(self.portfolio_value * self.max_event_pct - event_exposure)
+            if self.max_portfolio_usage_pct < 1.0:
+                caps.append(
+                    self.portfolio_value * self.max_portfolio_usage_pct
+                    - sum(current_positions.values())
+                )
+        return max(0.0, min(caps))
 
     async def enforce(
         self,

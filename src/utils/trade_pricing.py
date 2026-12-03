@@ -44,7 +44,11 @@ def _parse_trade_ts(value: Any) -> Optional[datetime]:
     if value in (None, ""):
         return None
     if isinstance(value, datetime):
-        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+        # Naive datetimes come from `datetime.now()` call sites, i.e. local
+        # wall-clock time. astimezone() interprets them as local and makes
+        # them aware; stamping them UTC shifted the waiver window by the
+        # machine's UTC offset.
+        return value if value.tzinfo is not None else value.astimezone()
     if isinstance(value, (int, float)):
         try:
             return datetime.fromtimestamp(float(value), tz=timezone.utc)
@@ -52,9 +56,12 @@ def _parse_trade_ts(value: Any) -> Optional[datetime]:
             return None
     if isinstance(value, str):
         try:
-            return datetime.fromisoformat(value.replace("Z", "+00:00"))
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
         except ValueError:
             return None
+        # API timestamps without an offset are UTC; keep the result aware so
+        # it can be compared against aware trade timestamps.
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
     return None
 
 
