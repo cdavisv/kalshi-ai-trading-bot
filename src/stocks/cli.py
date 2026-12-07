@@ -70,9 +70,17 @@ async def politicians_command(args: argparse.Namespace) -> int:
     data = None
     try:
         if args.follow:
-            print("Following:", ", ".join(tracker.follow(args.follow)))
+            try:
+                print("Following:", ", ".join(tracker.follow(args.follow)))
+            except ValueError as exc:
+                print(exc)
+                return 1
         if args.unfollow:
-            print("Following:", ", ".join(tracker.unfollow(args.unfollow)) or "nobody")
+            try:
+                print("Following:", ", ".join(tracker.unfollow(args.unfollow)) or "nobody")
+            except ValueError as exc:
+                print(exc)
+                return 1
         if not args.no_sync:
             status = await tracker.sync(pages=args.pages)
             if status["error"]:

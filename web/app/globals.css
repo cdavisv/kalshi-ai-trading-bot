@@ -2,12 +2,165 @@
 @tailwind components;
 @tailwind utilities;
 
-:root {
+/*
+ * Palettes. Each value is "R G B" so Tailwind can apply alpha.
+ * Neutrals n50..n900 run from "barely raised surface" to "strongest text",
+ * which lets the legacy slate classes work in both dark and light palettes.
+ */
+:root,
+[data-palette="ice"] {
+  color-scheme: dark;
+  --bg: 9 12 17;
+  --surface: 19 23 30;
+  --n50: 24 29 38;
+  --n100: 31 37 48;
+  --n200: 42 50 64;
+  --n300: 60 70 88;
+  --n400: 108 120 142;
+  --n500: 136 148 169;
+  --n600: 166 177 196;
+  --n700: 201 209 223;
+  --n800: 221 228 239;
+  --n900: 236 241 248;
+  --text: 236 241 248;
+  --accent: 125 211 252;
+  --accent2: 99 135 255;
+  --accent-ink: 6 20 32;
+
+  --pos-soft: 12 45 36;
+  --pos-line: 22 84 64;
+  --pos: 52 211 153;
+  --pos-text: 110 231 183;
+  --warn-soft: 54 38 10;
+  --warn-line: 104 72 16;
+  --warn: 245 158 11;
+  --warn-text: 252 211 77;
+  --neg-soft: 60 20 24;
+  --neg-line: 112 36 42;
+  --neg: 239 68 68;
+  --neg-text: 252 165 165;
+  --info-soft: 16 38 66;
+  --info-line: 30 64 110;
+  --info: 56 189 248;
+  --info-text: 147 197 253;
+
+  --shadow-panel: 0 1px 0 rgb(255 255 255 / 0.04) inset, 0 24px 48px -24px rgb(0 0 0 / 0.7);
+  --halo:
+    radial-gradient(1100px 560px at 8% -12%, rgb(var(--accent) / 0.13), transparent 62%),
+    radial-gradient(900px 520px at 100% 0%, rgb(var(--accent2) / 0.11), transparent 60%),
+    linear-gradient(180deg, rgb(var(--bg)) 0%, rgb(var(--bg)) 100%);
+}
+
+[data-palette="aurora"] {
+  --bg: 7 13 12;
+  --surface: 16 24 23;
+  --n50: 21 31 29;
+  --n100: 27 40 37;
+  --n200: 37 54 50;
+  --n300: 54 76 71;
+  --n400: 103 128 122;
+  --n500: 131 155 149;
+  --n600: 163 184 178;
+  --n700: 200 216 211;
+  --n800: 220 232 228;
+  --n900: 235 244 241;
+  --text: 235 244 241;
+  --accent: 94 234 212;
+  --accent2: 34 197 235;
+  --accent-ink: 4 26 24;
+}
+
+[data-palette="ember"] {
+  --bg: 14 11 9;
+  --surface: 25 21 18;
+  --n50: 32 27 23;
+  --n100: 41 34 29;
+  --n200: 56 47 40;
+  --n300: 78 66 57;
+  --n400: 131 116 104;
+  --n500: 158 143 131;
+  --n600: 187 174 163;
+  --n700: 218 208 199;
+  --n800: 232 224 217;
+  --n900: 245 239 234;
+  --text: 245 239 234;
+  --accent: 251 191 36;
+  --accent2: 249 115 22;
+  --accent-ink: 36 20 4;
+}
+
+[data-palette="orchid"] {
+  --bg: 12 10 19;
+  --surface: 22 19 33;
+  --n50: 28 24 42;
+  --n100: 36 31 53;
+  --n200: 49 43 71;
+  --n300: 69 61 97;
+  --n400: 121 113 150;
+  --n500: 148 141 176;
+  --n600: 178 172 202;
+  --n700: 211 206 229;
+  --n800: 227 223 240;
+  --n900: 240 238 249;
+  --text: 240 238 249;
+  --accent: 196 181 253;
+  --accent2: 244 114 182;
+  --accent-ink: 24 12 44;
+}
+
+[data-palette="daylight"] {
   color-scheme: light;
+  --bg: 241 245 250;
+  --surface: 255 255 255;
+  --n50: 248 250 252;
+  --n100: 241 245 249;
+  --n200: 226 232 240;
+  --n300: 203 213 225;
+  --n400: 148 163 184;
+  --n500: 100 116 139;
+  --n600: 71 85 105;
+  --n700: 51 65 85;
+  --n800: 30 41 59;
+  --n900: 15 23 42;
+  --text: 17 24 39;
+  --accent: 3 105 161;
+  --accent2: 13 148 136;
+  --accent-ink: 255 255 255;
+
+  --pos-soft: 236 253 245;
+  --pos-line: 167 243 208;
+  --pos: 16 185 129;
+  --pos-text: 4 120 87;
+  --warn-soft: 255 251 235;
+  --warn-line: 253 230 138;
+  --warn: 245 158 11;
+  --warn-text: 180 83 9;
+  --neg-soft: 254 242 242;
+  --neg-line: 254 202 202;
+  --neg: 239 68 68;
+  --neg-text: 185 28 28;
+  --info-soft: 239 246 255;
+  --info-line: 191 219 254;
+  --info: 59 130 246;
+  --info-text: 29 78 216;
+
+  --shadow-panel: 0 18px 40px rgb(15 23 42 / 0.08);
+}
+
+html {
+  background: rgb(var(--bg));
+}
+
+/* Compact layout: everything is rem-based, so one knob tightens the whole app. */
+html[data-layout="compact"] {
+  font-size: 14px;
 }
 
 body {
-  @apply bg-halo text-ink antialiased;
+  @apply text-ink antialiased;
+  background: var(--halo);
+  background-attachment: fixed;
+  min-height: 100vh;
 }
 
 a {
@@ -16,4 +169,85 @@ a {
 
 .font-serif {
   font-family: Georgia, "Times New Roman", serif;
+}
+
+/* Grid tracks may shrink below their content, so a wide table scrolls inside its card instead of stretching the page. */
+.grid > * {
+  min-width: 0;
+}
+
+::selection {
+  background: rgb(var(--accent) / 0.35);
+}
+
+* {
+  scrollbar-color: rgb(var(--n300)) transparent;
+  scrollbar-width: thin;
+}
+
+/* Form controls inherit the palette instead of the browser's light defaults. */
+input,
+select,
+textarea {
+  color: rgb(var(--text));
+}
+
+@keyframes pulse-ring {
+  0% {
+    transform: scale(1);
+    opacity: 0.7;
+  }
+  100% {
+    transform: scale(2.6);
+    opacity: 0;
+  }
+}
+
+@keyframes spark-draw {
+  from {
+    stroke-dashoffset: 1;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.spark-draw {
+  stroke-dasharray: 1;
+  animation: spark-draw 1.4s cubic-bezier(0.2, 0.7, 0.2, 1) both;
+}
+
+@layer components {
+  /* Graphite bento card: hairline border, soft top highlight, lift on hover. */
+  .bento-card {
+    @apply relative overflow-hidden rounded-3xl border border-slate-200/70 bg-white p-5 transition duration-300;
+    box-shadow: var(--shadow-panel);
+    background-image: linear-gradient(180deg, rgb(var(--n50) / 0.9) 0%, rgb(var(--surface)) 55%);
+  }
+  .bento-card:hover {
+    border-color: rgb(var(--accent) / 0.35);
+    transform: translateY(-2px);
+  }
+  .bento-label {
+    @apply text-[11px] font-semibold uppercase tracking-[0.22em] text-slate-500;
+  }
+  .live-dot {
+    @apply relative inline-flex h-2 w-2 rounded-full;
+  }
+  .live-dot::after {
+    content: "";
+    @apply absolute inset-0 rounded-full;
+    animation: pulse-ring 1.8s ease-out infinite;
+    background: inherit;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
 }

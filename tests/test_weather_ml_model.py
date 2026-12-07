@@ -169,3 +169,54 @@ async def test_adapter_ignores_ml_on_the_settlement_day() -> None:
         config=_config(ml_enabled=True, ml_blend_weight=0.5), ml_predictor=fake_ml,
     ).fetch_context(_temperature_event(target))
     assert fake_ml.calls == []
+
+
+async def test_live_prediction_reads_the_same_forecast_run_as_training() -> None:
+    """Live scoring must use previous_day{lead}, not key 0, or `revision` is always zero."""
+    model = wm.train_from_history([_synthetic_history("NY", days=500, bias=3.0, noise=1.0, seed=7)])
+    predictor = wm.WeatherMLPredictor(model)
+    today = date(2026, 3, 1)
+    target = today + timedelta(days=2)
+    iso = target.isoformat()
+    observed = {(today - timedelta(days=d)).isoformat(): {"high": 60.0, "low": 40.0} for d in range(1, 34)}
+    forecasts = {
+        0: {iso: {"high": 70.0, "low": 50.0}},  # the archive back-fills future days from the latest run
+        1: {iso: {"high": 70.0, "low": 50.0}},
+        2: {iso: {"high": 70.0, "low": 50.0}},  # today's run for a day two days out
+        3: {iso: {"high": 66.0, "low": 48.0}},  # yesterday's run
+    }
+
+    async def recent(key, station, day):
+        return observed, forecasts
+
+    predictor._recent = recent  # type: ignore[method-assign]
+    seen = {}
+    real = wm.feature_vector
+
+    def spy(**kwargs):
+        seen["features"] = real(**kwargs)
+        return seen["features"]
+
+    wm.feature_vector, original = spy, wm.feature_vector
+    try:
+        result = await predictor.predict(NYC, target, "high", 2, today=today)
+    finally:
+        wm.feature_vector = original
+    assert result is not None and result["forecast"] == 70.0
+    assert seen["features"][wm.FEATURE_NAMES.index("revision")] == pytest.approx(4.0)
+
+
+async def test_predictor_backs_off_after_a_data_source_failure() -> None:
+    model = wm.train_from_history([_synthetic_history("NY", days=500, bias=3.0, noise=1.0, seed=8)])
+    predictor = wm.WeatherMLPredictor(model)
+    calls = []
+
+    async def broken(key, station, day):
+        calls.append(key)
+        raise RuntimeError("ACIS down")
+
+    predictor._recent = broken  # type: ignore[method-assign]
+    today = date(2026, 3, 1)
+    for _ in range(3):
+        assert await predictor.predict(NYC, today + timedelta(days=2), "high", 2, today=today) is None
+    assert len(calls) == 1

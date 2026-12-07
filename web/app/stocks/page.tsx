@@ -150,7 +150,7 @@ export default async function StocksPage() {
               data={data.equityCurve}
               yAxisLabel="USD"
               seriesName="Agent"
-              color={account.totalReturn >= 0 ? "#0f766e" : "#be123c"}
+              tone={account.totalReturn >= 0 ? "positive" : "negative"}
               compare={
                 data.equityCurve.some((point) => point.benchmark != null)
                   ? { name: `Same money in ${data.benchmark?.symbol ?? "SPY"}`, values: data.equityCurve.map((point) => point.benchmark ?? null) }

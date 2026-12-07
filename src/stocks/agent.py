@@ -772,7 +772,9 @@ async def congress(agent: StockAgent) -> None:
         meta = {"politician_id": row["politician_id"], "politician": row["politician"], "tx_id": row["tx_id"]}
         if agent.buy(name, sym, size, who, stop_price=round(px * (1 - cfg.cg_stop_pct), 2), meta=meta):
             slots -= 1
-        handled.append(row["tx_id"])
+            handled.append(row["tx_id"])
+        # A refused buy (stale quote, buys paused today) stays unhandled and is retried
+        # until the disclosure ages out of the cg_max_age_days window.
     agent.broker.set_state("congress_sleeve", {"slot": slot, "handled": handled[-500:]}, agent.now)
 
 

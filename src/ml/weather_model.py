@@ -249,10 +249,13 @@ def feature_vector(
     """
     Features for one (station, target day, kind, lead).
 
-    ``forecast_lead_key`` selects which archived run supplies the forecast.
-    In training it equals ``lead`` (what was predicted ``lead`` days ahead).
-    Live it is 0: today's latest run for a day ``lead`` days from now. Both
-    use only information available on the issue day, so there is no leakage.
+    ``forecast_lead_key`` selects which archived run supplies the forecast and
+    defaults to ``lead`` (what was predicted ``lead`` days ahead). Training and
+    live scoring both use that default: for a day ``lead`` days from now the
+    archive's ``previous_day{lead}`` series is today's run and
+    ``previous_day{lead + 1}`` is yesterday's, so the ``revision`` feature means
+    the same thing in both. (Reading key 0 live would compare today's run with
+    itself, because the archive back-fills future days from the latest run.)
     """
     key = lead if forecast_lead_key is None else forecast_lead_key
     fc = _value(forecasts.get(key), target, kind)
@@ -382,7 +385,9 @@ def train_kind(X: np.ndarray, y: np.ndarray, days: Sequence[str], keys: Sequence
     model.fit(X[fit_mask], y[fit_mask])
     shift_c, sigma_c = model.predict(X[calib_mask])
     z = (y[calib_mask] - shift_c) / sigma_c
-    model.sigma_scale = float(np.clip(np.std(z), 0.6, 2.0))
+    # Root-mean-square, not the centred std: a leftover bias on the calibration slice
+    # must widen the spread instead of being subtracted out of it.
+    model.sigma_scale = float(np.clip(np.sqrt(np.mean(z ** 2)), 0.6, 2.0))
 
     fc = X[hold_mask, 0]
     lead = X[hold_mask, 1]
@@ -530,7 +535,8 @@ async def train_weather_model(
     histories = await collect_history(stations, days=days)
     if not histories:
         raise RuntimeError("no weather history could be downloaded")
-    model = train_from_history(histories)
+    # A dozen gradient-boosting fits: keep them off the event loop the bot trades on.
+    model = await asyncio.to_thread(train_from_history, histories)
     model.save(model_path, report_path)
     reset_predictor_cache()
     return model
@@ -546,6 +552,8 @@ class WeatherMLPredictor:
         self._own_client = client is None
         self._cache: Dict[str, Tuple[float, Daily, Dict[int, Daily]]] = {}
         self._cache_seconds = cache_seconds
+        self._failed: Dict[str, float] = {}
+        self._retry_seconds = 300.0
         self.max_age_days = max_age_days
 
     @property
@@ -586,13 +594,16 @@ class WeatherMLPredictor:
         if key is None:
             return None
         issue_day = today or (target - timedelta(days=int(lead_days)))
+        if time.time() - self._failed.get(key, 0.0) < self._retry_seconds:
+            return None  # the data source just failed for this station; do not hammer it per market
         try:
             observed, forecasts = await self._recent(key, station, issue_day)
         except Exception:
+            self._failed[key] = time.time()
             return None
         feats = feature_vector(
             observed=observed, forecasts=forecasts, target=target, kind=kind, lead=int(lead_days),
-            station_index=self.model.station_index[key], forecast_lead_key=0,
+            station_index=self.model.station_index[key],
         )
         if feats is None:
             return None

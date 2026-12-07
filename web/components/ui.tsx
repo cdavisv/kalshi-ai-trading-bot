@@ -1,34 +1,9 @@
 import clsx from "clsx";
-import Link from "next/link";
 import { ReactNode } from "react";
-import { MainNav } from "./nav";
+import { Shell } from "./shell";
 
 export function AppFrame({ children }: { children: ReactNode }) {
-  return (
-    <div className="min-h-screen bg-halo text-ink">
-      <header className="sticky top-0 z-30 border-b border-slate-200/70 bg-white/85 backdrop-blur-md">
-        <div className="mx-auto flex max-w-7xl flex-col gap-3 px-6 py-3 lg:flex-row lg:items-center lg:justify-between">
-          <Link href="/" className="flex items-center gap-3">
-            <span
-              aria-hidden
-              className="flex h-10 w-10 items-center justify-center rounded-2xl bg-gradient-to-br from-teal-600 to-emerald-700 text-lg font-bold text-white shadow-sm"
-            >
-              K
-            </span>
-            <span>
-              <span className="block text-[11px] font-semibold uppercase tracking-[0.3em] text-signal">Kalshi AI Trading Bot</span>
-              <span className="mt-0.5 flex flex-wrap items-center gap-2">
-                <span className="text-lg font-semibold tracking-tight text-steel">Trading Dashboard</span>
-                <HeaderModeBadge />
-              </span>
-            </span>
-          </Link>
-          <MainNav />
-        </div>
-      </header>
-      <main className="mx-auto max-w-7xl px-6 py-8">{children}</main>
-    </div>
-  );
+  return <Shell modeBadge={<HeaderModeBadge />}>{children}</Shell>;
 }
 
 function parseEnvBoolean(value: string | undefined): boolean | null {
@@ -87,7 +62,7 @@ export function Panel({
   return (
     <section
       className={clsx(
-        "rounded-3xl border border-slate-200/70 bg-white/90 p-6 shadow-panel backdrop-blur",
+        "animate-rise-in rounded-3xl border border-slate-200/70 bg-white/90 p-6 shadow-panel backdrop-blur",
         className
       )}
     >
@@ -131,7 +106,7 @@ export function StatCard({
   }[tone];
 
   return (
-    <div className="relative overflow-hidden rounded-2xl border border-slate-200/80 bg-white p-5 shadow-sm">
+    <div className="bento-card animate-rise-in !rounded-2xl">
       <span aria-hidden className={clsx("absolute inset-y-0 left-0 w-1", accent)} />
       <p className="text-[11px] font-semibold uppercase tracking-[0.2em] text-slate-500">{label}</p>
       <p className={clsx("mt-2 text-2xl font-semibold tabular-nums tracking-tight sm:text-3xl", toneClasses)}>{value}</p>

@@ -182,3 +182,86 @@ def test_agent_without_disclosure_data_is_unaffected():
     hb = tick_at(agent, data, session_open(DAY) + 30 * 60)
     assert hb["status"] == "trading" and broker.positions(SHADOW) == []
     assert not any(r["action"] == "error" for r in broker.conn.execute("SELECT action FROM decisions"))
+
+
+def test_follow_rejects_an_ambiguous_name_and_stores_the_member_id():
+    tracker, _ = tracker_with([[
+        raw_trade(1),
+        raw_trade(2, pid="S000001", last="Scott", first="Rick"),
+        raw_trade(3, pid="S000002", last="Scott", first="Tim"),
+    ]])
+    asyncio.run(tracker.sync(NOW))
+    try:
+        tracker.follow("Scott")
+    except ValueError as exc:
+        assert "Rick Scott" in str(exc) and "Tim Scott" in str(exc)
+    else:
+        raise AssertionError("an ambiguous name must not follow several people")
+    assert set(tracker.followed_ids()) == {"P000197"}
+    assert "S000002" in tracker.follow("Tim Scott")
+    assert set(tracker.followed_ids()) == {"P000197", "S000002"}
+    # A short surname must not be mistaken for a member id.
+    assert not cg.is_bioguide_id("Sanders") and cg.is_bioguide_id("P000197")
+
+
+def test_unfollow_works_by_id_or_name_and_survives_the_automatic_ranking():
+    tracker, broker = tracker_with([[raw_trade(i, pid="W000001", last="Winner", first="Big", ticker=f"S{i}:US") for i in range(1, 10)]],
+                                   min_scored_buys=3)
+    asyncio.run(tracker.sync(NOW))
+    broker.conn.execute("UPDATE congress_trades SET excess_return = 0.05 + tx_id * 0.001, published_ts = published_ts + tx_id * 86400")
+    assert "W000001" in tracker.followed_ids()  # picked automatically on its record
+    tracker.unfollow("Big Winner")
+    assert "W000001" not in tracker.followed_ids()  # and it stays removed
+    tracker.follow("W000001")
+    assert "W000001" in tracker.followed_ids()
+    tracker.unfollow("w000001")
+    assert "W000001" not in tracker.followed_ids()
+    # The default entry is an id; removing it by name works too.
+    tracker.client.pages = [[raw_trade(50)]]
+    asyncio.run(tracker.sync(NOW + 60, pages=1))
+    tracker.unfollow("Nancy Pelosi")
+    assert tracker.followed_ids() == {}
+
+
+def test_split_lots_in_one_filing_count_as_one_scored_buy():
+    tracker, broker = tracker_with([[raw_trade(i) for i in range(1, 6)]])
+    asyncio.run(tracker.sync(NOW))
+    broker.conn.execute("UPDATE congress_trades SET excess_return = 0.10")
+    member = next(m for m in tracker.members() if m["politician_id"] == "P000197")
+    assert member["trades"] == 5 and member["scored_buys"] == 1
+
+
+def test_sync_refills_the_gap_left_by_a_capped_or_failed_fetch():
+    page = lambda start: [raw_trade(i, pub="2026-11-12T14:00:00Z") for i in range(start, start + 3)]
+    tracker, broker = tracker_with([page(1)], catchup_pages=2, backfill_pages=4, refresh_pages=1)
+    asyncio.run(tracker.sync(NOW))
+    count = lambda: broker.conn.execute("SELECT COUNT(*) FROM congress_trades").fetchone()[0]
+    assert count() == 3
+
+    # Many new filings arrive while the agent is off: four all-new pages sit above the known one.
+    tracker.client.pages = [page(40), page(30), page(20), page(10), page(1)]
+    capped = asyncio.run(tracker.sync(NOW + 3600))
+    assert capped["new_trades"] == 6 and count() == 9  # stopped at the page cap, pages 3-4 unseen
+    healed = asyncio.run(tracker.sync(NOW + 7200))
+    assert healed["new_trades"] == 6 and count() == 15  # the next poll re-reads the backfill depth
+    # Once whole again, a routine poll stops at the first known trade.
+    tracker.client.calls.clear()
+    asyncio.run(tracker.sync(NOW + 10800))
+    assert [c for c in tracker.client.calls if c[1] is None] == [(1, None)]
+
+
+def test_congress_sleeve_retries_a_buy_that_was_refused():
+    at = session_open(DAY) + 30 * 60
+    agent, data, broker, _ = _agent_with_disclosure(at - 86400.0)
+    real_buy, refused = agent.buy, []
+
+    def refuse(*args, **kwargs):
+        refused.append(args[1])
+        return None
+
+    agent.buy = refuse
+    tick_at(agent, data, at)
+    assert refused == ["NVDA"] and broker.position("NVDA", SHADOW) is None
+    agent.buy = real_buy
+    tick_at(agent, data, at + 20 * 60)
+    assert broker.position("NVDA", SHADOW) is not None

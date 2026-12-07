@@ -181,6 +181,12 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
 
 
+def is_bioguide_id(text: str) -> bool:
+    """Bioguide ids are one letter and six digits (P000197)."""
+    text = text.strip()
+    return len(text) == 7 and text[0].isalpha() and text[1:].isdigit()
+
+
 def has_data(conn: sqlite3.Connection) -> bool:
     try:
         return conn.execute("SELECT 1 FROM congress_trades LIMIT 1").fetchone() is not None
@@ -206,7 +212,9 @@ class CongressTracker:
     """Polls disclosures into the stock agent's database and scores members."""
 
     FOLLOW_KEY = "congress_follow"
+    UNFOLLOW_KEY = "congress_unfollowed"
     STATUS_KEY = "congress_status"
+    COMPLETE_KEY = "congress_feed_complete"
 
     def __init__(
         self,
@@ -216,6 +224,8 @@ class CongressTracker:
         poll_seconds: float = 1800.0,
         backfill_pages: int = 10,
         refresh_pages: int = 3,
+        catchup_pages: int = 50,
+        announce_days: float = 14.0,
         score_seconds: float = 86400.0,
         auto_follow_top: int = 3,
         min_scored_buys: int = 8,
@@ -226,6 +236,9 @@ class CongressTracker:
         self.poll_seconds = poll_seconds
         self.backfill_pages = backfill_pages
         self.refresh_pages = refresh_pages
+        # Routine polls stop at the first known trade; this only bounds a long catch-up.
+        self.catchup_pages = max(catchup_pages, refresh_pages)
+        self.announce_days = announce_days
         self.score_seconds = score_seconds
         self.auto_follow_top = auto_follow_top
         self.min_scored_buys = min_scored_buys
@@ -240,39 +253,95 @@ class CongressTracker:
             self.broker.set_state(self.FOLLOW_KEY, saved)
         return list(saved)
 
+    def resolve(self, entry: str, members: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
+        """Members an id or name refers to: exact id, then exact name, then a partial name.
+
+        More than one result means the text is ambiguous (``Scott``, ``Lee``);
+        callers must not act on an ambiguous match.
+        """
+        low = entry.strip().lower()
+        if not low:
+            return []
+        members = self.members() if members is None else members
+        by_id = [m for m in members if m["politician_id"].lower() == low]
+        if by_id:
+            return by_id
+        exact = [m for m in members if (m["politician"] or "").lower() == low]
+        if exact:
+            return exact
+        return [m for m in members if low in (m["politician"] or "").lower()]
+
+    def unfollowed_ids(self) -> List[str]:
+        """Members the user removed; the automatic ranking must not bring them back."""
+        return list(self.broker.get_state(self.UNFOLLOW_KEY, []) or [])
+
     def follow(self, name: str) -> List[str]:
+        """Follow one member. Raises ValueError when the name matches several people."""
+        text = name.strip()
         entries = self.follow_entries()
-        if name.strip() and name.strip().lower() not in {e.lower() for e in entries}:
-            entries.append(name.strip())
+        if not text:
+            return entries
+        hits = self.resolve(text)
+        if len(hits) > 1:
+            names = ", ".join(f"{m['politician']} ({m['politician_id']})" for m in hits[:8])
+            raise ValueError(f"'{text}' matches {len(hits)} members: {names}. Use the full name or the id in brackets.")
+        key = hits[0]["politician_id"] if hits else (text.upper() if is_bioguide_id(text) else text)
+        if key.lower() not in {e.lower() for e in entries}:
+            entries.append(key)
             self.broker.set_state(self.FOLLOW_KEY, entries)
-            self.broker.commit()
+        blocked = [pid for pid in self.unfollowed_ids() if pid.lower() != key.lower()]
+        self.broker.set_state(self.UNFOLLOW_KEY, blocked)
+        self.broker.commit()
         return entries
 
     def unfollow(self, name: str) -> List[str]:
-        target = name.strip().lower()
-        matched = {m["politician_id"].lower() for m in self.members() if target and target in m["politician"].lower()}
-        entries = [
-            e for e in self.follow_entries()
-            if e.lower() != target and e.lower() not in matched and not (target and target in e.lower())
-        ]
-        self.broker.set_state(self.FOLLOW_KEY, entries)
+        """Stop following one member, including one the ranking picked automatically."""
+        text = name.strip()
+        entries = self.follow_entries()
+        if not text:
+            return entries
+        members = self.members()
+        followed = self.followed_ids()
+        # Prefer someone who is actually followed, so "Pelosi" is unambiguous even if two Pelosis have filed.
+        hits = self.resolve(text, [m for m in members if m["politician_id"] in followed]) or self.resolve(text, members)
+        if len(hits) > 1:
+            names = ", ".join(f"{m['politician']} ({m['politician_id']})" for m in hits[:8])
+            raise ValueError(f"'{text}' matches {len(hits)} members: {names}. Use the full name or the id in brackets.")
+        drop = {text.lower()}
+        if hits:
+            drop.update({hits[0]["politician_id"].lower(), (hits[0]["politician"] or "").lower()})
+        kept = []
+        for entry in entries:
+            resolved = self.resolve(entry, members)
+            same_member = bool(hits) and len(resolved) == 1 and resolved[0]["politician_id"] == hits[0]["politician_id"]
+            if entry.lower() in drop or same_member:
+                continue
+            kept.append(entry)
+        self.broker.set_state(self.FOLLOW_KEY, kept)
+        pid = hits[0]["politician_id"] if hits else (text.upper() if is_bioguide_id(text) else None)
+        if pid:
+            self.broker.set_state(self.UNFOLLOW_KEY, sorted(set(self.unfollowed_ids()) | {pid}))
         self.broker.commit()
-        return entries
+        return kept
 
     def followed_ids(self) -> Dict[str, str]:
         """{politician_id: why} - explicit follows plus the best-scoring members."""
         out: Dict[str, str] = {}
         members = self.members()
         for entry in self.follow_entries():
-            low = entry.lower()
-            hits = [m for m in members if m["politician_id"].lower() == low or low in m["politician"].lower()]
-            if hits:
-                for m in hits:
-                    out[m["politician_id"]] = "you follow them"
-            elif entry.isalnum() and len(entry) == 7 and entry[0].isalpha():  # a bioguide id with no trades stored yet
+            hits = self.resolve(entry, members)
+            if len(hits) == 1:
+                out[hits[0]["politician_id"]] = "you follow them"
+            elif not hits and is_bioguide_id(entry):  # a bioguide id with no trades stored yet
                 out[entry.upper()] = "you follow them"
+            # Several matches: an ambiguous legacy entry is ignored rather than copying strangers.
+        blocked = {pid.upper() for pid in self.unfollowed_ids()}
         ranked = sorted(
-            (m for m in members if (m["scored_buys"] or 0) >= self.min_scored_buys and (m["avg_excess_return"] or 0) > 0 and (m["t_stat"] or 0) >= 1.0),
+            (
+                m for m in members
+                if m["politician_id"].upper() not in blocked
+                and (m["scored_buys"] or 0) >= self.min_scored_buys and (m["avg_excess_return"] or 0) > 0 and (m["t_stat"] or 0) >= 1.0
+            ),
             key=lambda m: m["t_stat"], reverse=True,
         )
         for m in ranked[: self.auto_follow_top]:
@@ -306,8 +375,12 @@ class CongressTracker:
             ).fetchall()
         except sqlite3.OperationalError:
             return []
+        # Several lots of one ticker in one filing are a single decision, not independent evidence.
         scored: Dict[str, List[float]] = {}
-        for row in self.conn.execute("SELECT politician_id, excess_return FROM congress_trades WHERE excess_return IS NOT NULL"):
+        for row in self.conn.execute(
+            "SELECT politician_id, AVG(excess_return) AS excess_return FROM congress_trades WHERE excess_return IS NOT NULL "
+            "GROUP BY politician_id, symbol, CAST(published_ts / 86400 AS INTEGER)"
+        ):
             scored.setdefault(row["politician_id"], []).append(float(row["excess_return"]))
         out = []
         for row in rows:
@@ -326,16 +399,28 @@ class CongressTracker:
         """Pull the newest disclosures (and each followed member's history)."""
         now = time.time() if now is None else now
         first_run = not has_data(self.conn)
-        max_pages = pages or (self.backfill_pages if first_run else self.refresh_pages)
+        # "Complete" means the stored feed has no gap below its newest trade. A fetch that
+        # failed or hit its page cap before reaching known trades leaves a gap, so the
+        # next sync re-reads a full backfill instead of stopping at the first known trade.
+        complete = bool(self.broker.get_state(self.COMPLETE_KEY, not first_run))
+        backfill = first_run or not complete
+        max_pages = pages or (self.backfill_pages if backfill else self.catchup_pages)
         new: List[CongressTrade] = []
         error: Optional[str] = None
+        reached_known = False
         try:
             for page in range(1, max_pages + 1):
                 trades, total_pages = await self.client.fetch_trades(page=page)
                 added = self.store(trades, now)
                 new.extend(added)
-                if page >= total_pages or (not first_run and pages is None and len(added) < len(trades)):
-                    break  # reached trades we already had
+                if page >= total_pages:
+                    reached_known = True
+                    break
+                if not backfill and len(added) < len(trades):
+                    reached_known = True  # reached trades we already had
+                    if pages is None:
+                        break  # an explicit --pages keeps reading to deepen the history
+            self.broker.set_state(self.COMPLETE_KEY, bool(backfill or reached_known), now)
             done = set(self.broker.get_state("congress_backfilled", []) or [])
             for pid in self.followed_ids():
                 if pid in done:
@@ -349,11 +434,14 @@ class CongressTracker:
             self.broker.set_state("congress_backfilled", sorted(done), now)
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
+            if backfill or (new and not reached_known):
+                self.broker.set_state(self.COMPLETE_KEY, False, now)
 
         followed = self.followed_ids()
         if not first_run:
+            recent = now - self.announce_days * 86400  # a member's back-history is not news
             for t in sorted(new, key=lambda t: t.published_ts or 0):
-                if t.politician_id in followed:
+                if t.politician_id in followed and (t.published_ts or 0) >= recent:
                     self.broker.log_decision(
                         now, "congress", "disclosure",
                         f"{t.politician} disclosed a {t.side} of {t.symbol or t.issuer or 'an asset'} ({describe_value(t.value)}), traded {t.tx_date}, filed {t.filed_date}",
@@ -375,11 +463,13 @@ class CongressTracker:
         return status
 
     # ------------------------------------------------------------------ score
-    async def score(self, data, now: Optional[float] = None, *, max_symbols: int = 150, lookback_days: int = 300, benchmark: str = "SPY") -> int:
+    async def score(self, data, now: Optional[float] = None, *, max_symbols: int = 150, lookback_days: int = 300, benchmark: str = "SPY", horizon_bars: int = 60) -> int:
         """Measure each disclosed buy against the market since it became public.
 
         Entry is the first daily close *after* the disclosure was published,
-        so the number is what a follower could actually have earned.
+        so the number is what a follower could actually have earned. Every buy
+        is measured over the same ``horizon_bars`` trading days (or as many as
+        exist so far), so old and new disclosures are comparable.
         """
         now = time.time() if now is None else now
         rows = self.conn.execute(
@@ -402,11 +492,12 @@ class CongressTracker:
             except Exception:
                 bars_by_symbol[sym] = []
 
-        def growth(bars: Sequence[Any], after_ts: float) -> Optional[Tuple[float, int]]:
-            later = [b for b in bars if b.ts > after_ts]
+        def growth(bars: Sequence[Any], after_ts: float) -> Optional[Tuple[float, int, int]]:
+            """(return, first bar ts, last bar ts) over at most ``horizon_bars`` bars after ``after_ts``."""
+            later = [b for b in bars if b.ts > after_ts][: horizon_bars + 1]
             if len(later) < 6 or later[0].close <= 0:  # under a week of history says nothing
                 return None
-            return later[-1].close / later[0].close - 1.0, later[0].ts
+            return later[-1].close / later[0].close - 1.0, later[0].ts, later[-1].ts
 
         scored = 0
         for row in rows:
@@ -416,10 +507,13 @@ class CongressTracker:
             own = growth(bars, row["published_ts"])
             if own is None:
                 continue
-            market = growth([b for b in bench if b.ts >= own[1]], own[1] - 1)
-            if market is None:
+            # Same window for the index: it starts and ends on the stock's own bars, so a
+            # delisted or halted stock is not compared with a market that kept running.
+            window = [b for b in bench if own[1] <= b.ts <= own[2]]
+            if len(window) < 2 or window[0].close <= 0:
                 continue
-            self.conn.execute("UPDATE congress_trades SET excess_return=?, scored_ts=? WHERE tx_id=?", (own[0] - market[0], now, row["tx_id"]))
+            market = window[-1].close / window[0].close - 1.0
+            self.conn.execute("UPDATE congress_trades SET excess_return=?, scored_ts=? WHERE tx_id=?", (own[0] - market, now, row["tx_id"]))
             scored += 1
         status = self.broker.get_state(self.STATUS_KEY) or {}
         status.update({"last_score_ts": now, "scored_buys": scored, "followed": self.followed_ids()})
