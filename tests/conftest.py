@@ -41,3 +41,13 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     for item in items:
         if "live_kalshi" in item.keywords:
             item.add_marker(skip_live)
+
+
+@pytest.fixture(autouse=True)
+def _no_saved_weather_ml_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep tests hermetic: never pick up a weather ML model trained on this machine."""
+    try:
+        import src.ml.weather_model as weather_model
+    except Exception:
+        return
+    monkeypatch.setattr(weather_model, "get_predictor", lambda *args, **kwargs: None)

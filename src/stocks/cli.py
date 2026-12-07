@@ -4,6 +4,7 @@
     python -m src.stocks status         # account, positions, sleeve weights
     python -m src.stocks backtest       # replay the agent over history
     python -m src.stocks reset          # wipe the paper account and start over
+    python -m src.stocks politicians    # politicians' disclosed stock trades
 
 Also reachable as ``python cli.py stocks <command>``.
 """
@@ -19,16 +20,18 @@ from typing import List, Optional
 
 from src.stocks.agent import StockAgent, StockConfig
 from src.stocks.broker import MAIN, SHADOW, PaperBroker, default_db_path
+from src.stocks.congress import CongressTracker, describe_value, utc_day
 from src.stocks.data import YahooMarketData, is_market_open, next_market_open, to_ny
 from src.stocks.news import NewsFeed
 
 
-async def run_live(cfg: StockConfig, *, db_path: Optional[str] = None, max_ticks: Optional[int] = None, with_news: bool = True) -> None:
+async def run_live(cfg: StockConfig, *, db_path: Optional[str] = None, max_ticks: Optional[int] = None, with_news: bool = True, with_congress: bool = True) -> None:
     """Tick the agent on the wall clock. Paper only: no order ever leaves this process."""
     broker = PaperBroker(db_path, starting_cash=cfg.starting_cash)
     data = YahooMarketData()
     news = NewsFeed(broker) if with_news else None
-    agent = StockAgent(cfg, data, broker, news_feed=news, mode="paper")
+    congress = CongressTracker(broker) if with_congress and cfg.cg_enabled else None
+    agent = StockAgent(cfg, data, broker, news_feed=news, congress_feed=congress, mode="paper")
     print(f"Stock agent started (paper). Universe {len(cfg.universe)} symbols, equity ${broker.equity():,.2f}, db {broker.db_path}")
     ticks = 0
     try:
@@ -54,7 +57,61 @@ async def run_live(cfg: StockConfig, *, db_path: Optional[str] = None, max_ticks
     finally:
         if news is not None:
             await news.close()
+        if congress is not None:
+            await congress.close()
         await data.close()
+        broker.close()
+
+
+async def politicians_command(args: argparse.Namespace) -> int:
+    """Sync and show politicians' disclosed stock trades."""
+    broker = PaperBroker(args.db)
+    tracker = CongressTracker(broker)
+    data = None
+    try:
+        if args.follow:
+            print("Following:", ", ".join(tracker.follow(args.follow)))
+        if args.unfollow:
+            print("Following:", ", ".join(tracker.unfollow(args.unfollow)) or "nobody")
+        if not args.no_sync:
+            status = await tracker.sync(pages=args.pages)
+            if status["error"]:
+                print(f"Could not reach the disclosure feed: {status['error']}", file=sys.stderr)
+            else:
+                print(f"Synced: {status['new_trades']} new trades, {status['total_trades']} stored.")
+        if args.score:
+            data = YahooMarketData()
+            print(f"Scored {await tracker.score(data)} disclosed buys against the market.")
+        followed = tracker.followed_ids()
+        members = {m["politician_id"]: m for m in tracker.members()}
+        print("\nFollowed politicians")
+        for pid, why in followed.items():
+            m = members.get(pid)
+            if not m:
+                print(f"  {pid}: no trades stored yet ({why})")
+                continue
+            record = (
+                f"{m['scored_buys']} buys scored, {m['avg_excess_return']:+.1%} vs market since disclosure"
+                if m["scored_buys"] else "buys not scored yet (run with --score)"
+            )
+            print(f"  {m['politician']} ({m['party'][:1].upper()}-{m['state']}, {m['chamber']}): {m['trades']} trades, {record} - {why}")
+        where, params = "", []
+        if args.name:
+            where, params = "WHERE LOWER(politician) LIKE ?", [f"%{args.name.lower()}%"]
+        rows = broker.conn.execute(
+            f"SELECT * FROM congress_trades {where} ORDER BY published_ts DESC LIMIT ?", (*params, args.limit)
+        ).fetchall()
+        print(f"\nLatest disclosures{' for ' + args.name if args.name else ''}")
+        for r in rows:
+            star = "*" if r["politician_id"] in followed else " "
+            print(f" {star} published {utc_day(r['published_ts'])}  {r['politician'][:22]:22s} {r['side']:8s} {(r['symbol'] or r['issuer'] or '?')[:14]:14s} {describe_value(r['value']):>18s}  traded {r['tx_date']}")
+        if not rows:
+            print("  none stored yet")
+        return 0
+    finally:
+        if data is not None:
+            await data.close()
+        await tracker.close()
         broker.close()
 
 
@@ -94,6 +151,15 @@ def build_parser(prog: str = "python -m src.stocks") -> argparse.ArgumentParser:
     run = sub.add_parser("run", help="Trade (paper) in real time")
     run.add_argument("--ticks", type=int, default=None, help="Stop after N ticks (default: run until stopped)")
     run.add_argument("--no-news", action="store_true", help="Do not poll headlines")
+    run.add_argument("--no-congress", action="store_true", help="Do not poll politicians' disclosed trades")
+    pol = sub.add_parser("politicians", help="Politicians' disclosed stock trades (Nancy Pelosi and others)")
+    pol.add_argument("--name", default=None, help="Only show trades by politicians whose name contains this")
+    pol.add_argument("--follow", default=None, help="Add a politician (name or bioguide id) to the follow list")
+    pol.add_argument("--unfollow", default=None, help="Remove a politician from the follow list")
+    pol.add_argument("--limit", type=int, default=25, help="How many trades to list")
+    pol.add_argument("--pages", type=int, default=None, help="Pages of 100 trades to download (default: catch up)")
+    pol.add_argument("--no-sync", action="store_true", help="Show what is stored without downloading")
+    pol.add_argument("--score", action="store_true", help="Measure each disclosed buy against the market")
     sub.add_parser("status", help="Show the paper account")
     bt = sub.add_parser("backtest", help="Replay the agent over history")
     bt.add_argument("--mode", choices=["daily", "intraday"], default="daily")
@@ -109,13 +175,15 @@ def run_command(args: argparse.Namespace) -> int:
     command = args.stocks_command
     if command == "run":
         try:
-            asyncio.run(run_live(cfg, db_path=args.db, max_ticks=args.ticks, with_news=not args.no_news))
+            asyncio.run(run_live(cfg, db_path=args.db, max_ticks=args.ticks, with_news=not args.no_news, with_congress=not args.no_congress))
         except KeyboardInterrupt:
             print("stopped")
         return 0
     if command == "status":
         print_status(args.db)
         return 0
+    if command == "politicians":
+        return asyncio.run(politicians_command(args))
     if command == "backtest":
         from src.stocks.backtest import run_backtest
 

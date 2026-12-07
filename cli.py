@@ -1422,6 +1422,59 @@ def cmd_weather(args: argparse.Namespace) -> None:
     asyncio.run(_run())
 
 
+def cmd_weather_ml(args: argparse.Namespace) -> None:
+    """Train or inspect the weather station-error ML model."""
+    import json
+
+    from src.ml import weather_model as wm
+
+    action = getattr(args, "weather_ml_command", None) or "status"
+    if action == "train":
+        print(f"Downloading {args.days} days of forecasts and official station readings...")
+        model = asyncio.run(wm.train_weather_model(days=int(args.days)))
+        print(wm.format_report(model.report()))
+        print(f"Saved to {wm.DEFAULT_MODEL_PATH}")
+        return
+    if action == "predict":
+        from datetime import date as _date, datetime as _dt, timedelta as _td
+
+        from src.data.weather_stations import KALSHI_WEATHER_STATIONS, station_local_today
+
+        predictor = wm.get_predictor()
+        if predictor is None:
+            print("No trained model yet. Run: python cli.py weather-ml train")
+            return
+
+        async def _predict() -> None:
+            try:
+                for key, station in KALSHI_WEATHER_STATIONS.items():
+                    today = station_local_today(station)
+                    for lead in range(1, int(args.days_ahead) + 1):
+                        target = today + _td(days=lead)
+                        parts = []
+                        for kind in wm.KINDS:
+                            out = await predictor.predict(station, target, kind, lead, today=today)
+                            parts.append(
+                                f"{kind} {out['mu']:.1f}F +/-{out['sigma']:.1f} (raw forecast {out['forecast']:.1f}, correction {out['correction']:+.1f})"
+                                if out else f"{kind} n/a"
+                            )
+                        print(f"  {key:5s} {target.isoformat()}  " + "   ".join(parts))
+            finally:
+                await predictor.aclose()
+
+        asyncio.run(_predict())
+        return
+    if not os.path.exists(wm.DEFAULT_REPORT_PATH):
+        print("No trained model yet. Run: python cli.py weather-ml train")
+        return
+    with open(wm.DEFAULT_REPORT_PATH, encoding="utf-8") as fh:
+        report = json.load(fh)
+    print(wm.format_report(report))
+    age = wm.model_age_days()
+    if age is not None:
+        print(f"  Model file is {age:.1f} days old (the bot retrains it weekly while running).")
+
+
 def cmd_weather_scan(args: argparse.Namespace) -> None:
     """Sweep all open weather events with the deterministic model."""
 
@@ -2150,6 +2203,25 @@ def build_parser() -> argparse.ArgumentParser:
         "--json", action="store_true", help="Emit machine-readable JSON"
     )
     p_weather_scan.set_defaults(func=cmd_weather_scan)
+
+    # --- weather-ml ---
+    p_weather_ml = subparsers.add_parser(
+        "weather-ml",
+        help="Train or inspect the weather machine-learning model",
+        description=(
+            "A model trained on each settlement station's past forecast errors "
+            "(as-issued forecasts vs the official climate record). It is blended "
+            "into weather probabilities only while it beats the plain forecast "
+            "on history it has not seen."
+        ),
+    )
+    weather_ml_sub = p_weather_ml.add_subparsers(dest="weather_ml_command")
+    p_wml_train = weather_ml_sub.add_parser("train", help="Download history and retrain")
+    p_wml_train.add_argument("--days", type=int, default=700, help="Days of history (default 700)")
+    weather_ml_sub.add_parser("status", help="Show the last training report")
+    p_wml_predict = weather_ml_sub.add_parser("predict", help="Corrected highs/lows for every station")
+    p_wml_predict.add_argument("--days-ahead", type=int, default=3, help="How many days ahead (1-5)")
+    p_weather_ml.set_defaults(func=cmd_weather_ml)
 
     # --- weather-scan-readiness ---
     p_weather_scan_ready = subparsers.add_parser(

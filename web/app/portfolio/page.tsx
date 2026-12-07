@@ -164,7 +164,7 @@ function pnlDeltaClass(value: number): string {
   }
 
   if (value < 0) {
-    return "text-rose-700";
+    return "text-red-700";
   }
 
   return "text-slate-500";
@@ -172,7 +172,7 @@ function pnlDeltaClass(value: number): string {
 
 function feeDivergenceDeltaClass(value: number): string {
   if (value > 0) {
-    return "text-rose-700";
+    return "text-red-700";
   }
 
   if (value < 0) {
@@ -1150,7 +1150,7 @@ export default async function PortfolioPage() {
                     </div>
                     <p
                       className={`text-sm font-semibold ${
-                        trade.pnl >= 0 ? "text-emerald-700" : "text-rose-700"
+                        trade.pnl >= 0 ? "text-emerald-700" : "text-red-700"
                       }`}
                     >
                       {formatMoney(trade.pnl)}

@@ -126,7 +126,7 @@ export function PaperTradingResetControls({
             and live execution rows stay intact.
           </p>
           {showAllDataReset ? (
-            <p className="mt-2 max-w-3xl text-sm text-rose-600">
+            <p className="mt-2 max-w-3xl text-sm text-red-600">
               The All Data reset requires typing CLEAR ALL and deletes every tracked
               table in this dashboard database.
             </p>
@@ -137,7 +137,7 @@ export function PaperTradingResetControls({
             type="button"
             onClick={handleReset}
             disabled={!paperRuntime || isClearing || isPending}
-            className="rounded-full border border-rose-200 bg-white px-4 py-2 text-sm font-semibold text-rose-700 transition hover:border-rose-400 hover:bg-rose-50 disabled:cursor-not-allowed disabled:border-slate-200 disabled:text-slate-400"
+            className="rounded-full border border-red-200 bg-white px-4 py-2 text-sm font-semibold text-red-700 transition hover:border-red-400 hover:bg-red-50 disabled:cursor-not-allowed disabled:border-slate-200 disabled:text-slate-400"
           >
             {isClearingPaper ? "Clearing" : isPending ? "Refreshing" : "Clear Paper Data"}
           </button>
@@ -146,7 +146,7 @@ export function PaperTradingResetControls({
               type="button"
               onClick={handleClearAll}
               disabled={isClearing || isPending}
-              className="rounded-full border border-rose-400 bg-rose-50 px-4 py-2 text-sm font-semibold text-rose-800 transition hover:border-rose-600 hover:bg-rose-100 disabled:cursor-not-allowed disabled:border-slate-200 disabled:bg-white disabled:text-slate-400"
+              className="rounded-full border border-red-400 bg-red-50 px-4 py-2 text-sm font-semibold text-red-800 transition hover:border-red-600 hover:bg-red-100 disabled:cursor-not-allowed disabled:border-slate-200 disabled:bg-white disabled:text-slate-400"
             >
               {isClearingAll ? "Clearing all data" : isPending ? "Refreshing" : "Clear All Data"}
             </button>
@@ -160,7 +160,7 @@ export function PaperTradingResetControls({
         </p>
       ) : null}
       {error ? (
-        <p className="rounded-2xl border border-rose-100 bg-rose-50 px-4 py-3 text-sm text-rose-800">
+        <p className="rounded-2xl border border-red-100 bg-red-50 px-4 py-3 text-sm text-red-800">
           {error}
         </p>
       ) : null}

@@ -108,7 +108,7 @@ export default async function StocksPage() {
             <code>python cli.py stocks run</code>.{data.agent.error ? ` Last error: ${data.agent.error}` : ""}
           </p>
         ) : null}
-        <div className="mt-5 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        <div className="mt-5 grid gap-4 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-6">
           <StatCard label="Account value" value={formatMoney(account.equity)} helpText={`Started with ${formatMoney(account.startingCash)}`} />
           <StatCard
             label="Total gain"
@@ -122,13 +122,41 @@ export default async function StocksPage() {
             value={String(account.closedTrades)}
             helpText={account.closedTrades ? `${account.winRate.toFixed(0)}% won - ${signedMoney(account.realizedPnl)} realized` : "None yet"}
           />
+          <StatCard
+            label={`Vs ${data.benchmark?.symbol ?? "SPY"}`}
+            value={data.benchmark ? signedPercent(data.benchmark.accountReturnPct - data.benchmark.returnPct) : "-"}
+            tone={data.benchmark ? tone(data.benchmark.accountReturnPct - data.benchmark.returnPct) : "default"}
+            helpText={
+              data.benchmark
+                ? `Agent ${signedPercent(data.benchmark.accountReturnPct)}, index ${signedPercent(data.benchmark.returnPct)} since ${shortTime(data.benchmark.since).split(",")[0]}`
+                : "Compares with the index once the agent has run"
+            }
+          />
+          <StatCard
+            label="Worst drop"
+            value={`${(data.maxDrawdownPct ?? 0).toFixed(1)}%`}
+            tone={(data.maxDrawdownPct ?? 0) < -10 ? "negative" : "default"}
+            helpText="Largest fall from a peak"
+          />
         </div>
       </Panel>
 
       <div className="grid gap-6 xl:grid-cols-[2fr_1fr]">
         <Panel eyebrow="Performance" title="Account value over time">
           {data.equityCurve.length > 1 ? (
-            <LineChart title="" multiDay data={data.equityCurve} yAxisLabel="USD" color={account.totalReturn >= 0 ? "#0f766e" : "#be123c"} />
+            <LineChart
+              title=""
+              multiDay
+              data={data.equityCurve}
+              yAxisLabel="USD"
+              seriesName="Agent"
+              color={account.totalReturn >= 0 ? "#0f766e" : "#be123c"}
+              compare={
+                data.equityCurve.some((point) => point.benchmark != null)
+                  ? { name: `Same money in ${data.benchmark?.symbol ?? "SPY"}`, values: data.equityCurve.map((point) => point.benchmark ?? null) }
+                  : undefined
+              }
+            />
           ) : (
             <EmptyState title="No history yet" body="The chart fills in as the agent runs during market hours." />
           )}

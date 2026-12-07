@@ -153,7 +153,9 @@ export function getStocksPayload() {
     sleeves: [] as Array<Record<string, unknown>>,
     positions: [] as ReturnType<typeof mapStockPosition>[],
     shadowPositions: [] as ReturnType<typeof mapStockPosition>[],
-    equityCurve: [] as Array<{ timestamp: string; value: number }>,
+    equityCurve: [] as Array<{ timestamp: string; value: number; benchmark?: number | null }>,
+    benchmark: null as null | { symbol: string; returnPct: number; accountReturnPct: number; since: string | null },
+    maxDrawdownPct: 0,
     decisions: [] as Array<Record<string, unknown>>,
     watchlist: [] as Array<Record<string, unknown>>,
     closedTrades: [] as Array<Record<string, unknown>>,
@@ -209,8 +211,42 @@ export function getStocksPayload() {
       };
     });
 
-    const curveRows = all(db, "SELECT ts, equity FROM equity_curve WHERE book = 'main' ORDER BY ts");
-    const equityCurve = downsample(curveRows, 400).map((row) => ({ timestamp: iso(row.ts) ?? "", value: num(row.equity) }));
+    // Account value next to "what the same money would be worth in the index",
+    // measured from the first tick that recorded an index price.
+    let curveRows = all(
+      db,
+      "SELECT e.ts AS ts, e.equity AS equity, b.price AS price, b.symbol AS symbol FROM equity_curve e LEFT JOIN benchmark_curve b ON b.ts = e.ts WHERE e.book = 'main' ORDER BY e.ts"
+    );
+    if (!curveRows.length) {
+      curveRows = all(db, "SELECT ts, equity FROM equity_curve WHERE book = 'main' ORDER BY ts");
+    }
+    const firstBench = curveRows.find((row) => numOrNull(row.price) !== null && num(row.price) > 0);
+    const lastBench = [...curveRows].reverse().find((row) => numOrNull(row.price) !== null && num(row.price) > 0);
+    const benchBase = firstBench ? num(firstBench.equity) / num(firstBench.price) : null;
+    const equityCurve = downsample(curveRows, 400).map((row) => ({
+      timestamp: iso(row.ts) ?? "",
+      value: num(row.equity),
+      benchmark: benchBase !== null && numOrNull(row.price) !== null && num(row.ts) >= num(firstBench?.ts) ? num(row.price) * benchBase : null
+    }));
+    const lastEquity = curveRows.length ? num(curveRows[curveRows.length - 1].equity) : 0;
+    const benchmark =
+      firstBench && lastBench && firstBench !== lastBench
+        ? {
+            symbol: str(firstBench.symbol) || "SPY",
+            returnPct: (num(lastBench.price) / num(firstBench.price) - 1) * 100,
+            accountReturnPct: num(firstBench.equity) > 0 ? (lastEquity / num(firstBench.equity) - 1) * 100 : 0,
+            since: iso(firstBench.ts)
+          }
+        : null;
+    let peak = 0;
+    let maxDrawdownPct = 0;
+    for (const row of curveRows) {
+      const value = num(row.equity);
+      peak = Math.max(peak, value);
+      if (peak > 0) {
+        maxDrawdownPct = Math.min(maxDrawdownPct, (value / peak - 1) * 100);
+      }
+    }
 
     const decisions = all(db, "SELECT id, ts, sleeve, symbol, action, detail FROM decisions ORDER BY id DESC LIMIT 60").map((row) => ({
       id: num(row.id),
@@ -290,12 +326,280 @@ export function getStocksPayload() {
       positions,
       shadowPositions,
       equityCurve,
+      benchmark,
+      maxDrawdownPct,
       decisions,
       watchlist,
       closedTrades,
       news
     };
   });
+}
+
+// ------------------------------------------------------------ politicians
+
+const BUCKET_LABELS: Array<[number, string]> = [
+  [8_000, "$1K-$15K"],
+  [32_500, "$15K-$50K"],
+  [75_000, "$50K-$100K"],
+  [175_000, "$100K-$250K"],
+  [375_000, "$250K-$500K"],
+  [750_000, "$500K-$1M"],
+  [3_000_000, "$1M-$5M"],
+  [15_000_000, "$5M-$25M"],
+  [37_500_000, "$25M-$50M"]
+];
+
+/** Disclosures report a dollar range; the feed gives its midpoint. */
+export function disclosedRange(value: number | null): string {
+  if (value === null || value <= 0) {
+    return "Not disclosed";
+  }
+  for (const [midpoint, label] of BUCKET_LABELS) {
+    if (value <= midpoint * 1.05) {
+      return label;
+    }
+  }
+  return "Over $50M";
+}
+
+function mapCongressTrade(row: Row, followed: Record<string, unknown>) {
+  const value = numOrNull(row.value);
+  return {
+    id: num(row.tx_id),
+    politicianId: str(row.politician_id),
+    politician: str(row.politician),
+    party: str(row.party),
+    chamber: str(row.chamber),
+    state: str(row.state),
+    symbol: str(row.symbol) || null,
+    issuer: str(row.issuer),
+    assetType: str(row.asset_type),
+    side: str(row.side),
+    tradedOn: str(row.tx_date) || null,
+    filedOn: str(row.filed_date) || null,
+    publishedAt: iso(row.published_ts),
+    value,
+    amountRange: disclosedRange(value),
+    owner: str(row.owner),
+    filingUrl: /^https:\/\//.test(str(row.filing_url)) ? str(row.filing_url) : null,
+    reportingGapDays: numOrNull(row.reporting_gap),
+    excessReturnPct: numOrNull(row.excess_return) === null ? null : num(row.excess_return) * 100,
+    followed: str(row.politician_id) in followed
+  };
+}
+
+export function getPoliticiansPayload() {
+  const file = stocksDatabasePath();
+  const empty = {
+    available: false as boolean,
+    generatedAt: new Date().toISOString(),
+    source: "Capitol Trades (House Clerk and Senate eFD filings)",
+    lastSyncAt: null as string | null,
+    lastSuccessAt: null as string | null,
+    lastScoredAt: null as string | null,
+    error: null as string | null,
+    totalTrades: 0,
+    members: [] as Array<Record<string, unknown>>,
+    trades: [] as ReturnType<typeof mapCongressTrade>[],
+    followedTrades: [] as ReturnType<typeof mapCongressTrade>[],
+    popular: [] as Array<Record<string, unknown>>,
+    positions: [] as ReturnType<typeof mapStockPosition>[],
+    sleeve: null as null | { book: string; closedTrades: number; winRate: number | null; realizedPnl: number; note: string }
+  };
+
+  return withDb(file, empty, (db) => {
+    const total = num(all(db, "SELECT COUNT(*) AS n FROM congress_trades")[0]?.n);
+    const status = kv(db, "congress_status");
+    if (!total && !status) {
+      return empty;
+    }
+    const followed = (status?.followed ?? {}) as Record<string, unknown>;
+
+    const scoreRows = all(
+      db,
+      "SELECT politician_id, COUNT(*) AS n, AVG(excess_return) AS avg, SUM(excess_return > 0) AS wins FROM congress_trades WHERE excess_return IS NOT NULL GROUP BY politician_id"
+    );
+    const scores = new Map(scoreRows.map((row) => [str(row.politician_id), row]));
+    const memberRows = all(
+      db,
+      "SELECT politician_id, MAX(politician) AS politician, MAX(party) AS party, MAX(chamber) AS chamber, MAX(state) AS state, COUNT(*) AS trades, SUM(side = 'buy') AS buys, SUM(side = 'sell') AS sells, COALESCE(SUM(value), 0) AS volume, MAX(tx_date) AS last_trade, MAX(published_ts) AS last_published FROM congress_trades GROUP BY politician_id"
+    );
+    const members = memberRows
+      .map((row) => {
+        const id = str(row.politician_id);
+        const score = scores.get(id);
+        const scored = num(score?.n);
+        return {
+          id,
+          name: str(row.politician),
+          party: str(row.party),
+          chamber: str(row.chamber),
+          state: str(row.state),
+          trades: num(row.trades),
+          buys: num(row.buys),
+          sells: num(row.sells),
+          volume: num(row.volume),
+          lastTradedOn: str(row.last_trade) || null,
+          lastPublishedAt: iso(row.last_published),
+          followed: id in followed,
+          followReason: id in followed ? str(followed[id]) : null,
+          scoredBuys: scored,
+          avgExcessReturnPct: scored ? num(score?.avg) * 100 : null,
+          beatMarketPct: scored ? (num(score?.wins) / scored) * 100 : null
+        };
+      })
+      .sort((a, b) => Number(b.followed) - Number(a.followed) || b.volume - a.volume)
+      .slice(0, 60);
+
+    const trades = all(db, "SELECT * FROM congress_trades ORDER BY published_ts DESC, tx_id DESC LIMIT 80").map((row) => mapCongressTrade(row, followed));
+    const followedIds = Object.keys(followed);
+    const followedTrades = followedIds.length
+      ? all(
+          db,
+          `SELECT * FROM congress_trades WHERE politician_id IN (${followedIds.map(() => "?").join(",")}) ORDER BY published_ts DESC, tx_id DESC LIMIT 40`,
+          ...followedIds
+        ).map((row) => mapCongressTrade(row, followed))
+      : [];
+
+    const since = Date.now() / 1000 - 90 * 86400;
+    const popular = all(
+      db,
+      "SELECT symbol, MAX(issuer) AS issuer, COUNT(DISTINCT CASE WHEN side = 'buy' THEN politician_id END) AS buyers, COUNT(DISTINCT CASE WHEN side = 'sell' THEN politician_id END) AS sellers, COALESCE(SUM(CASE WHEN side = 'buy' THEN value END), 0) AS bought, COALESCE(SUM(CASE WHEN side = 'sell' THEN value END), 0) AS sold FROM congress_trades WHERE symbol IS NOT NULL AND published_ts >= ? GROUP BY symbol ORDER BY buyers DESC, bought DESC LIMIT 15",
+      since
+    ).map((row) => ({
+      symbol: str(row.symbol),
+      issuer: str(row.issuer),
+      buyers: num(row.buyers),
+      sellers: num(row.sellers),
+      bought: num(row.bought),
+      sold: num(row.sold)
+    }));
+
+    const positions = all(db, "SELECT * FROM positions WHERE sleeve = 'congress' ORDER BY opened_ts DESC").map(mapStockPosition);
+    const allocator = kv(db, "allocator");
+    const sleeveState = ((allocator?.sleeves ?? {}) as Record<string, Row>).congress;
+    const book = str(sleeveState?.book) || "shadow";
+    const stats = all(db, "SELECT COUNT(*) AS n, COALESCE(SUM(pnl), 0) AS pnl, COALESCE(SUM(pnl > 0), 0) AS wins FROM closed_trades WHERE sleeve = 'congress' AND book = ?", book)[0] ?? {};
+    const closedCount = num(stats.n);
+
+    return {
+      available: true,
+      generatedAt: new Date().toISOString(),
+      source: str(status?.source) || empty.source,
+      lastSyncAt: iso(status?.last_sync_ts),
+      lastSuccessAt: iso(status?.last_success_ts),
+      lastScoredAt: iso(status?.last_score_ts),
+      error: str(status?.error) || null,
+      totalTrades: total,
+      members,
+      trades,
+      followedTrades,
+      popular,
+      positions,
+      sleeve: {
+        book,
+        closedTrades: closedCount,
+        winRate: closedCount ? (num(stats.wins) / closedCount) * 100 : null,
+        realizedPnl: num(stats.pnl),
+        note: str(sleeveState?.note)
+      }
+    };
+  });
+}
+
+// ---------------------------------------------------------------- weather
+
+export function weatherReportPath(): string {
+  return resolvePath("WEATHER_ML_REPORT_PATH", path.join("logs", "weather_ml_report.json"));
+}
+
+type WeatherScore = { mae: number; crps: number; bin_log_loss: number; coverage_1sigma: number };
+
+function mapWeatherKind(kind: string, info: Row) {
+  const baseline = (info.baseline ?? null) as WeatherScore | null;
+  const model = (info.model ?? null) as WeatherScore | null;
+  const byLead = Object.entries((info.by_lead ?? {}) as Record<string, { baseline: WeatherScore; model: WeatherScore; rows: number }>).map(([lead, row]) => ({
+    leadDays: Number(lead),
+    rows: num(row.rows),
+    baselineMiss: num(row.baseline?.mae),
+    modelMiss: num(row.model?.mae)
+  }));
+  const byStation = Object.entries((info.by_station ?? {}) as Record<string, Row>).map(([station, row]) => ({
+    station,
+    rows: num(row.rows),
+    baselineMiss: num(row.baseline_mae),
+    modelMiss: num(row.model_mae)
+  }));
+  return {
+    kind,
+    inUse: Boolean(info.validated),
+    rows: num(info.rows),
+    holdoutRows: num(info.holdout_rows),
+    holdoutFrom: str(info.holdout_from) || null,
+    holdoutTo: str(info.holdout_to) || null,
+    reason: str(info.reason) || null,
+    baselineMiss: baseline ? num(baseline.mae) : null,
+    modelMiss: model ? num(model.mae) : null,
+    scoreImprovementPct: numOrNull(info.crps_improvement_pct),
+    baselineCoveragePct: baseline ? num(baseline.coverage_1sigma) * 100 : null,
+    modelCoveragePct: model ? num(model.coverage_1sigma) * 100 : null,
+    byLead,
+    byStation
+  };
+}
+
+export function getWeatherPayload() {
+  const reportFile = weatherReportPath();
+  let report: Row | null = null;
+  if (fs.existsSync(reportFile)) {
+    report = json<Row | null>(fs.readFileSync(reportFile, "utf8"), null);
+  }
+  const trainedTs = numOrNull(report?.trained_ts);
+  const model = report
+    ? {
+        trainedAt: iso(trainedTs),
+        ageDays: trainedTs ? (Date.now() / 1000 - trainedTs) / 86400 : null,
+        historyStart: str(report.history_start) || null,
+        historyEnd: str(report.history_end) || null,
+        stations: Array.isArray(report.stations) ? (report.stations as unknown[]).map(str) : [],
+        kinds: Object.entries((report.kinds ?? {}) as Record<string, Row>).map(([kind, info]) => mapWeatherKind(kind, info))
+      }
+    : null;
+
+  const scan = withDb(serverConfig.databasePath, { runId: null as string | null, scannedAt: null as string | null, candidates: [] as Array<Record<string, unknown>> }, (db) => {
+    const latest = all(db, "SELECT run_id, created_at FROM live_trade_decisions WHERE strategy = 'weather_scan' ORDER BY id DESC LIMIT 1")[0];
+    if (!latest) {
+      return { runId: null, scannedAt: null, candidates: [] };
+    }
+    const rows = all(
+      db,
+      "SELECT market_ticker, title, side, limit_price, edge_pct, confidence, payload_json FROM live_trade_decisions WHERE strategy = 'weather_scan' AND run_id = ? ORDER BY edge_pct DESC LIMIT 40",
+      str(latest.run_id)
+    );
+    return {
+      runId: str(latest.run_id),
+      scannedAt: str(latest.created_at) || null,
+      candidates: rows.map((row) => {
+        const payload = json<Row>(row.payload_json, {});
+        const notes = ((payload.diagnostics as Row | undefined)?.notes ?? []) as unknown[];
+        return {
+          ticker: str(row.market_ticker),
+          title: str(row.title),
+          side: str(row.side),
+          price: numOrNull(row.limit_price),
+          modelProbability: numOrNull(payload.side_win_probability) ?? numOrNull(row.confidence),
+          netEdge: numOrNull(payload.net_edge) ?? numOrNull(row.edge_pct),
+          quality: numOrNull(payload.quality),
+          leadDays: numOrNull(payload.lead_days),
+          method: str(payload.method),
+          usedMl: notes.some((note) => str(note).includes("ML station model"))
+        };
+      })
+    };
+  });
+
+  return { available: Boolean(model) || scan.candidates.length > 0, generatedAt: new Date().toISOString(), model, scan };
 }
 
 // ---------------------------------------------------------------- follow

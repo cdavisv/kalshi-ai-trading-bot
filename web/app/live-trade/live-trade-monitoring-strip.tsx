@@ -272,7 +272,7 @@ function MonitoringMiniCard({
     neutral: "text-steel",
     positive: "text-emerald-700",
     warning: "text-amber-700",
-    negative: "text-rose-700",
+    negative: "text-red-700",
   }[tone];
 
   return (
@@ -299,7 +299,7 @@ function EventMonitoringCard({
     neutral: "border-slate-100 bg-slate-50/80",
     positive: "border-emerald-100 bg-emerald-50/70",
     warning: "border-amber-100 bg-amber-50/70",
-    negative: "border-rose-100 bg-rose-50/70",
+    negative: "border-red-100 bg-red-50/70",
   }[tone];
 
   return (

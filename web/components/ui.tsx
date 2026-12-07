@@ -1,69 +1,29 @@
 import clsx from "clsx";
 import Link from "next/link";
 import { ReactNode } from "react";
-
-const NAV_LINKS = [
-  {
-    href: "/",
-    label: "Overview"
-  },
-  {
-    href: "/live-trade",
-    label: "Live Trade"
-  },
-  {
-    href: "/quick-flip",
-    label: "Quick Flip"
-  },
-  {
-    href: "/stocks",
-    label: "Stocks"
-  },
-  {
-    href: "/follow",
-    label: "Follow Bots"
-  },
-  {
-    href: "/markets",
-    label: "Markets"
-  },
-  {
-    href: "/portfolio",
-    label: "Portfolio"
-  },
-  {
-    href: "/safety",
-    label: "Safety"
-  },
-  {
-    href: "/analysis",
-    label: "Analysis"
-  }
-];
+import { MainNav } from "./nav";
 
 export function AppFrame({ children }: { children: ReactNode }) {
   return (
     <div className="min-h-screen bg-halo text-ink">
-      <header className="border-b border-white/60 bg-white/80 backdrop-blur">
-        <div className="mx-auto flex max-w-7xl flex-col gap-4 px-6 py-5 lg:flex-row lg:items-center lg:justify-between">
-          <div>
-            <p className="text-xs uppercase tracking-[0.35em] text-signal">
-              Kalshi AI Trading Bot
-            </p>
-            <div className="mt-1 flex flex-wrap items-center gap-3">
-              <h1 className="font-serif text-2xl font-semibold text-steel">
-                Node Dashboard
-              </h1>
-              <HeaderModeBadge />
-            </div>
-          </div>
-          <nav className="grid w-full grid-cols-2 gap-2 text-sm font-medium text-slate-600 sm:flex sm:w-auto sm:flex-wrap">
-            {NAV_LINKS.map((route) => (
-              <NavLink key={route.href} href={route.href}>
-                {route.label}
-              </NavLink>
-            ))}
-          </nav>
+      <header className="sticky top-0 z-30 border-b border-slate-200/70 bg-white/85 backdrop-blur-md">
+        <div className="mx-auto flex max-w-7xl flex-col gap-3 px-6 py-3 lg:flex-row lg:items-center lg:justify-between">
+          <Link href="/" className="flex items-center gap-3">
+            <span
+              aria-hidden
+              className="flex h-10 w-10 items-center justify-center rounded-2xl bg-gradient-to-br from-teal-600 to-emerald-700 text-lg font-bold text-white shadow-sm"
+            >
+              K
+            </span>
+            <span>
+              <span className="block text-[11px] font-semibold uppercase tracking-[0.3em] text-signal">Kalshi AI Trading Bot</span>
+              <span className="mt-0.5 flex flex-wrap items-center gap-2">
+                <span className="text-lg font-semibold tracking-tight text-steel">Trading Dashboard</span>
+                <HeaderModeBadge />
+              </span>
+            </span>
+          </Link>
+          <MainNav />
         </div>
       </header>
       <main className="mx-auto max-w-7xl px-6 py-8">{children}</main>
@@ -99,7 +59,7 @@ function HeaderModeBadge() {
     (live === true || shadow === true ? false : true);
   const label = live ? "Live default" : shadow ? "Shadow default" : paper ? "Paper mode" : "Mode unset";
   const className = live
-    ? "border-rose-200 bg-rose-50 text-rose-700"
+    ? "border-red-200 bg-red-50 text-red-700"
     : shadow
       ? "border-amber-200 bg-amber-50 text-amber-700"
       : paper
@@ -110,17 +70,6 @@ function HeaderModeBadge() {
     <span className={clsx("rounded-full border px-3 py-1 text-xs font-semibold", className)}>
       {label}
     </span>
-  );
-}
-
-function NavLink({ href, children }: { href: string; children: ReactNode }) {
-  return (
-    <Link
-      href={href}
-      className="rounded-full border border-slate-200 bg-white px-4 py-2 text-center transition hover:border-signal hover:text-signal"
-    >
-      {children}
-    </Link>
   );
 }
 
@@ -138,17 +87,17 @@ export function Panel({
   return (
     <section
       className={clsx(
-        "rounded-[28px] border border-white/70 bg-white/85 p-6 shadow-panel backdrop-blur",
+        "rounded-3xl border border-slate-200/70 bg-white/90 p-6 shadow-panel backdrop-blur",
         className
       )}
     >
       {(eyebrow || title) && (
         <div className="mb-4">
           {eyebrow ? (
-            <p className="text-xs uppercase tracking-[0.35em] text-slate-400">{eyebrow}</p>
+            <p className="text-[11px] font-semibold uppercase tracking-[0.28em] text-signal/80">{eyebrow}</p>
           ) : null}
           {title ? (
-            <h2 className="mt-2 break-words text-xl font-semibold text-steel">{title}</h2>
+            <h2 className="mt-1.5 break-words text-lg font-semibold tracking-tight text-steel">{title}</h2>
           ) : null}
         </div>
       )}
@@ -174,12 +123,19 @@ export function StatCard({
     warning: "text-ember",
     negative: "text-rose"
   }[tone];
+  const accent = {
+    default: "bg-slate-300",
+    positive: "bg-emerald-500",
+    warning: "bg-amber-500",
+    negative: "bg-red-500"
+  }[tone];
 
   return (
-    <div className="rounded-[24px] border border-slate-100 bg-slate-50/90 p-5">
-      <p className="text-xs uppercase tracking-[0.28em] text-slate-500">{label}</p>
-      <p className={clsx("mt-3 text-3xl font-semibold", toneClasses)}>{value}</p>
-      {helpText ? <p className="mt-2 text-sm text-slate-500">{helpText}</p> : null}
+    <div className="relative overflow-hidden rounded-2xl border border-slate-200/80 bg-white p-5 shadow-sm">
+      <span aria-hidden className={clsx("absolute inset-y-0 left-0 w-1", accent)} />
+      <p className="text-[11px] font-semibold uppercase tracking-[0.2em] text-slate-500">{label}</p>
+      <p className={clsx("mt-2 text-2xl font-semibold tabular-nums tracking-tight sm:text-3xl", toneClasses)}>{value}</p>
+      {helpText ? <p className="mt-1.5 text-sm text-slate-500">{helpText}</p> : null}
     </div>
   );
 }
@@ -195,11 +151,11 @@ export function Badge({
     neutral: "bg-slate-100 text-slate-700",
     positive: "bg-emerald-100 text-emerald-700",
     warning: "bg-amber-100 text-amber-700",
-    negative: "bg-rose-100 text-rose-700"
+    negative: "bg-red-100 text-red-700"
   }[tone];
 
   return (
-    <span className={clsx("rounded-full px-3 py-1 text-xs font-semibold", toneClasses)}>
+    <span className={clsx("inline-flex items-center whitespace-nowrap rounded-full px-2.5 py-1 text-xs font-semibold", toneClasses)}>
       {children}
     </span>
   );
@@ -222,9 +178,40 @@ export function EmptyState({
   body: string;
 }) {
   return (
-    <div className="rounded-[24px] border border-dashed border-slate-200 bg-slate-50/80 px-6 py-10 text-center">
+    <div className="rounded-2xl border border-dashed border-slate-300 bg-slate-50/70 px-6 py-10 text-center">
       <h3 className="text-lg font-semibold text-steel">{title}</h3>
       <p className="mt-2 text-sm text-slate-500">{body}</p>
+    </div>
+  );
+}
+
+/** Small labelled number, e.g. inside a table cell or card footer. */
+export function Meter({ value, max = 100, tone = "positive" }: { value: number; max?: number; tone?: "positive" | "negative" | "neutral" }) {
+  const pct = Math.max(0, Math.min(100, (Math.abs(value) / max) * 100));
+  const bar = { positive: "bg-emerald-500", negative: "bg-red-500", neutral: "bg-slate-400" }[tone];
+  return (
+    <span className="inline-block h-1.5 w-full overflow-hidden rounded-full bg-slate-100 align-middle">
+      <span className={clsx("block h-full rounded-full", bar)} style={{ width: `${pct}%` }} />
+    </span>
+  );
+}
+
+/** Shared table shell so every data table has the same header and row rhythm. */
+export function DataTable({ head, children, minWidth = 640 }: { head: Array<{ label: string; align?: "left" | "right" }>; children: ReactNode; minWidth?: number }) {
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full text-sm" style={{ minWidth }}>
+        <thead>
+          <tr className="border-b border-slate-200 text-left text-[11px] uppercase tracking-[0.14em] text-slate-500">
+            {head.map((column) => (
+              <th key={column.label} className={clsx("pb-2 pr-3 font-semibold last:pr-0", column.align === "right" && "text-right")}>
+                {column.label}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody className="[&>tr:hover]:bg-slate-50/80 [&>tr]:border-b [&>tr]:border-slate-100 [&>tr:last-child]:border-0">{children}</tbody>
+      </table>
     </div>
   );
 }

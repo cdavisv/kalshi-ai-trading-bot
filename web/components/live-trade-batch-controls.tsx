@@ -112,7 +112,7 @@ export function LiveTradeBatchControls({
       ) : null}
 
       {mutation.error ? (
-        <p className="mt-2 text-sm text-rose-700">
+        <p className="mt-2 text-sm text-red-700">
           {mutation.error instanceof Error
             ? mutation.error.message
             : "Failed to queue live-trade analyses."}

@@ -267,7 +267,7 @@ export function PortfolioOperatorStrip({
       </div>
 
       {runtime?.error ? (
-        <div className="mt-4 rounded-2xl border border-rose-200 bg-rose-50/80 px-4 py-3 text-sm text-rose-700">
+        <div className="mt-4 rounded-2xl border border-red-200 bg-red-50/80 px-4 py-3 text-sm text-red-700">
           Latest runtime error: {runtime.error}
         </div>
       ) : null}

@@ -253,7 +253,7 @@ export function AnalysisResultCard({
           </ul>
         </div>
       ) : null}
-      {analysis.error ? <p className="mt-4 text-sm text-rose-700">{analysis.error}</p> : null}
+      {analysis.error ? <p className="mt-4 text-sm text-red-700">{analysis.error}</p> : null}
     </div>
   );
 }

@@ -727,11 +727,26 @@ class WeatherAdapter(TradingLoggerMixin):
         http_client: Optional[Any] = None,
         data_client: Optional["WeatherDataClient"] = None,
         config: Optional[Any] = None,
+        ml_predictor: Optional[Any] = None,
     ) -> None:
         from src.config.settings import settings as _settings
         from src.data.weather_client import WeatherDataClient
 
         self.config = config if config is not None else _settings.weather
+        # Station-error ML model. Loaded automatically in production; callers
+        # that inject their own data client (tests) opt in explicitly.
+        self.ml_predictor = ml_predictor
+        if (
+            ml_predictor is None
+            and data_client is None
+            and bool(getattr(self.config, "ml_enabled", False))
+        ):
+            try:
+                from src.ml.weather_model import get_predictor
+
+                self.ml_predictor = get_predictor()
+            except Exception:
+                self.ml_predictor = None
         self._owns_data_client = data_client is None
         self.data_client = data_client or WeatherDataClient(
             http_client=http_client,
@@ -997,6 +1012,26 @@ class WeatherAdapter(TradingLoggerMixin):
                 sigma_extra += 0.5 * disagreement
                 base_signals["forecast"]["source_disagreement_f"] = round(disagreement, 2)
 
+        ml_prediction = None
+        ml_weight = max(0.0, min(1.0, float(getattr(cfg, "ml_blend_weight", 0.0) or 0.0)))
+        if (
+            self.ml_predictor is not None
+            and ml_weight > 0
+            and running_value is None
+            and method == "ensemble"
+            and lead_days >= 1
+        ):
+            try:
+                ml_prediction = await self.ml_predictor.predict(
+                    station, period.start, kind, int(lead_days), today=now_local.date()
+                )
+            except Exception as exc:  # the ML layer must never break the forecast
+                self.logger.warning("Weather ML prediction failed", error=str(exc))
+                ml_prediction = None
+        base_signals["forecast"]["ml_model"] = (
+            {**ml_prediction, "blend_weight": ml_weight} if ml_prediction else None
+        )
+
         base_signals["forecast"]["ensemble_member_count"] = len(members)
         base_signals["forecast"]["ensemble_models"] = ensemble.get("models")
         base_signals["forecast"]["forecast_method"] = method
@@ -1025,10 +1060,39 @@ class WeatherAdapter(TradingLoggerMixin):
             )
             if estimate is None:
                 continue
+            if ml_prediction is not None:
+                estimate = self._blend_ml(estimate, ml_prediction, ml_weight)
             probabilities[interp.ticker] = self._probability_entry(
                 market=market, interp=interp, estimate=estimate
             )
         return probabilities, "ok" if probabilities else "no_buckets_modeled"
+
+    @staticmethod
+    def _blend_ml(estimate: Any, ml_prediction: Mapping[str, Any], weight: float) -> Any:
+        """Mix the ensemble bucket probability with the ML model's.
+
+        Both are proper distributions over the same continuous bounds, so a
+        linear mix keeps sibling buckets summing to one.
+        """
+        from dataclasses import replace
+
+        from src.ml.weather_model import gaussian_bucket_probability
+        from src.utils.weather_probability import SOFT_CEIL, SOFT_FLOOR
+
+        ml_p = gaussian_bucket_probability(
+            float(ml_prediction["mu"]),
+            float(ml_prediction["sigma"]),
+            estimate.continuous_lower,
+            estimate.continuous_upper,
+        )
+        blended = (1.0 - weight) * float(estimate.probability) + weight * ml_p
+        blended = max(SOFT_FLOOR, min(SOFT_CEIL, blended))
+        note = (
+            f"blended {weight:.0%} with ML station model "
+            f"(mu {float(ml_prediction['mu']):.1f}, sigma {float(ml_prediction['sigma']):.1f}, "
+            f"p {ml_p:.3f}; ensemble alone {float(estimate.probability):.3f})"
+        )
+        return replace(estimate, probability=blended, notes=[*estimate.notes, note])
 
     # ------------------------------------------------------------------
     # Precipitation (daily or month-total) model

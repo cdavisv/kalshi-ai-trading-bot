@@ -656,7 +656,7 @@ export function QuickFlipConfigEditor({
         </p>
       ) : null}
       {error ? (
-        <p className="rounded-2xl border border-rose-100 bg-rose-50 px-4 py-3 text-sm text-rose-800">
+        <p className="rounded-2xl border border-red-100 bg-red-50 px-4 py-3 text-sm text-red-800">
           {error}
         </p>
       ) : null}

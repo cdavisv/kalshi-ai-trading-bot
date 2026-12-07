@@ -310,7 +310,7 @@ function CalibrationBucketsChart({ buckets }: { buckets: CalibrationBucket[] }) 
               />
               {!empty ? (
                 <div
-                  className="absolute top-0 bottom-0 w-px bg-rose-500"
+                  className="absolute top-0 bottom-0 w-px bg-red-500"
                   style={{ left: `${Math.round(bucket.realizedRate * 100)}%` }}
                   aria-label={`Realized ${formatPercent(bucket.realizedRate * 100, 0)}`}
                 />
@@ -357,9 +357,9 @@ export default async function SafetyPage({
         <Panel
           eyebrow="Dashboard API"
           title="Safety data is temporarily unavailable"
-          className="border-rose-200 bg-rose-50/90"
+          className="border-red-200 bg-red-50/90"
         >
-          <p className="max-w-3xl text-sm leading-6 text-rose-800">
+          <p className="max-w-3xl text-sm leading-6 text-red-800">
             {error} Showing an empty local fallback until the API responds.
           </p>
         </Panel>

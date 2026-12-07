@@ -47,7 +47,7 @@ function signedMoneyClass(value: number): string {
   }
 
   if (value < 0) {
-    return "text-rose-700";
+    return "text-red-700";
   }
 
   return "text-slate-600";

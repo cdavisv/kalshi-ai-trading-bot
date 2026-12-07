@@ -13,7 +13,7 @@ npm run dev                     # dashboard: /stocks and /follow
 ```
 
 Other commands: `stocks status`, `stocks backtest [--mode daily|intraday]`,
-`stocks reset --yes`, `follow status`, `follow reset --yes`.
+`stocks reset --yes`, `stocks politicians`, `follow status`, `follow reset --yes`.
 
 Settings (environment): `STOCKS_UNIVERSE` (space/comma separated symbols),
 `STOCKS_STARTING_CASH` (default 100000), `STOCKS_TICK_SECONDS`,
@@ -34,6 +34,7 @@ Capital is split across sleeves:
 | momentum | Weekly: hold the 5 strongest uptrending names, trailing ATR stop | 15%, real |
 | pullback | At the close: buy uptrending names with RSI-2 < 10, sell the bounce | 20%, real |
 | scalper | Intraday opening-range breakout on unusual volume | 5%, trial only |
+| congress | Copies fresh stock buys disclosed by followed politicians | 5%, trial only |
 
 The allocator re-weights each sleeve from its last 40 closed trades, moves any
 sleeve whose record turns clearly negative to the trial ("shadow") book, and
@@ -55,6 +56,37 @@ on the default universe comes from choosing this cycle's winners in advance and
 should not be expected live. Intraday strategies tested on 60 days of 5-minute
 bars (opening-range breakout, VWAP reversion, intraday momentum, gap fades)
 lost money after 2 bps/side costs, which is why the scalper is trial-only.
+
+The dashboard compares the account with "the same money in SPY" from the first
+tick that recorded an index price, and shows the largest fall from a peak.
+
+### Politician trades (`src/stocks/congress.py`, dashboard `/politicians`)
+
+Members of Congress must disclose their own and their spouse's stock trades
+within 45 days (STOCK Act). The agent polls those filings every 30 minutes
+through Capitol Trades' public feed (an unofficial aggregation of the House
+Clerk and Senate eFD filings; each trade links back to the official filing)
+and stores them in `stock_trading.db`.
+
+```bash
+python cli.py stocks politicians                    # sync and list the newest filings
+python cli.py stocks politicians --name pelosi      # one politician's trades
+python cli.py stocks politicians --follow "Khanna"  # add to the follow list (--unfollow removes)
+python cli.py stocks politicians --score            # measure disclosed buys against SPY
+```
+
+Nancy Pelosi is followed by default (`CONGRESS_FOLLOW`, comma separated names
+or bioguide ids, sets the initial list). Up to three more members are followed
+automatically when their disclosed buys have clearly beaten the market.
+
+Each stock buy is scored from the first close *after* it was published against
+SPY over the same days - what a follower could have earned, not what the
+politician earned. The `congress` sleeve paper-buys a followed member's
+disclosed purchase when it is $15K or more and no older than a week, and sells
+when they disclose a sale, after 90 days, or at a 15% loss. It trades in the
+trial book only: filings lag the trade by days to weeks and studies of
+post-2012 disclosures find little dependable edge in copying them, so it has
+to earn real (paper) capital through its own record like any other sleeve.
 
 To connect a real broker later, implement `Broker` in `src/stocks/broker.py`
 (`buy`, `sell`, `positions`, `equity`) and pass it to `StockAgent`.

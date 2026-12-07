@@ -121,9 +121,9 @@ export default async function HomePage() {
         <Panel
           eyebrow="Dashboard API"
           title="Overview data is temporarily unavailable"
-          className="border-rose-200 bg-rose-50/90"
+          className="border-red-200 bg-red-50/90"
         >
-          <p className="max-w-3xl text-sm leading-6 text-rose-800">
+          <p className="max-w-3xl text-sm leading-6 text-red-800">
             {error} Showing an empty local fallback until the API responds.
           </p>
         </Panel>
@@ -262,7 +262,7 @@ export default async function HomePage() {
                             Exited {formatTimestamp(trade.exit_timestamp)}
                           </p>
                         </div>
-                        <p className={trade.pnl >= 0 ? "text-sm font-semibold text-emerald-700" : "text-sm font-semibold text-rose-700"}>
+                        <p className={trade.pnl >= 0 ? "text-sm font-semibold text-emerald-700" : "text-sm font-semibold text-red-700"}>
                           {formatMoney(trade.pnl)}
                         </p>
                       </div>

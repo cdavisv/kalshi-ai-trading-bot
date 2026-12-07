@@ -399,6 +399,24 @@ class UnifiedTradingBot:
                 self.logger.error(f"Error in performance evaluation: {e}")
                 await asyncio.sleep(300)
 
+    async def _refresh_weather_ml_model(self) -> None:
+        """Retrain the weather station model when it is missing or stale."""
+        if not bool(getattr(settings.weather, "ml_enabled", False)):
+            return
+        try:
+            from src.ml.weather_model import ensure_fresh_model
+
+            model = await ensure_fresh_model(
+                max_age_days=float(getattr(settings.weather, "ml_retrain_days", 7.0) or 7.0)
+            )
+            if model is not None:
+                self.logger.info(
+                    "Weather ML model retrained",
+                    kinds={k: v.validated for k, v in model.kinds.items()},
+                )
+        except Exception as e:  # training is best-effort; the scan runs without it
+            self.logger.warning(f"Weather ML retrain skipped: {e}")
+
     async def _run_weather_scan(self, db_manager: DatabaseManager, kalshi_client: KalshiClient):
         """
         Background task: deterministic weather edge scanner.
@@ -411,6 +429,7 @@ class UnifiedTradingBot:
 
         while not self.shutdown_event.is_set():
             try:
+                await self._refresh_weather_ml_model()
                 summary = await run_weather_scan(
                     db_manager=db_manager,
                     kalshi_client=kalshi_client,
