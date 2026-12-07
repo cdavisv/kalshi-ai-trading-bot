@@ -18,6 +18,7 @@ import time
 from datetime import datetime
 from typing import List, Optional
 
+from src.ml import stock_model
 from src.stocks.agent import StockAgent, StockConfig
 from src.stocks.broker import MAIN, SHADOW, PaperBroker, default_db_path
 from src.stocks.congress import CongressTracker, describe_value, utc_day
@@ -152,6 +153,44 @@ def print_status(db_path: Optional[str] = None) -> None:
         broker.close()
 
 
+def print_ml_status(model) -> None:
+    info = stock_model.describe(model)
+    if not info["trained"]:
+        print("Stock ML model: not trained yet. Run: python cli.py stocks ml train")
+        return
+    trained = datetime.fromtimestamp(info["trained_ts"]).strftime("%Y-%m-%d %H:%M")
+    print(f"Stock ML model (trained {trained}, {info['rows']:,} examples from {info['symbols']} symbols)")
+    print(f"  Predicts: chance a stock beats SPY over the next {info['horizon_days']} trading days")
+    if info.get("auc") is None:
+        print("  Not enough history for a held-out test; treat the score as unproven.")
+        return
+    print(f"  Held-out test ({info['test_rows']:,} examples the model never saw):")
+    print(f"    AUC {info['auc']:.3f} (0.50 is a coin flip)")
+    print(f"    Top-scored fifth beat SPY {info['top_quintile_hit_rate'] * 100:.1f}% of the time (all stocks: {info['base_rate'] * 100:.1f}%)")
+    print(f"    Top fifth averaged {info['top_quintile_excess'] * 100:+.2f}% vs SPY; bottom fifth {info['bottom_quintile_excess'] * 100:+.2f}%")
+    print("  Verdict: " + ("shows a small edge on held-out data" if info["has_skill"] else "no reliable edge on held-out data; shown for reference only"))
+    print("  The score is advisory: it is recorded with each review and buy, and does not place trades.")
+
+
+def ml_command(cfg: StockConfig, command: str) -> int:
+    if command == "status":
+        print_ml_status(stock_model.StockMLModel.load())
+        return 0
+    from src.stocks.data import download_history
+
+    print(f"Downloading 10 years of daily prices for {len(cfg.universe)} symbols...")
+    bars = asyncio.run(download_history(cfg.universe, "1d", "10y"))
+    history = {sym: [(b.ts, b.close) for b in rows] for sym, rows in bars.items()}
+    model = stock_model.train(history, cfg.core_symbol)
+    if model is None:
+        print("Not enough price history to train.")
+        return 1
+    model.save()
+    stock_model.reset_model_cache()
+    print_ml_status(model)
+    return 0
+
+
 def build_parser(prog: str = "python -m src.stocks") -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog=prog, description="Stock paper-trading agent")
     parser.add_argument("--db", default=None, help=f"SQLite path (default: {default_db_path()})")
@@ -169,6 +208,8 @@ def build_parser(prog: str = "python -m src.stocks") -> argparse.ArgumentParser:
     pol.add_argument("--no-sync", action="store_true", help="Show what is stored without downloading")
     pol.add_argument("--score", action="store_true", help="Measure each disclosed buy against the market")
     sub.add_parser("status", help="Show the paper account")
+    ml = sub.add_parser("ml", help="Stock ML score: train it or show how it tested")
+    ml.add_argument("ml_command", choices=["train", "status"])
     bt = sub.add_parser("backtest", help="Replay the agent over history")
     bt.add_argument("--mode", choices=["daily", "intraday"], default="daily")
     bt.add_argument("--save", default=None, help="Write the simulated account to this SQLite file (for the dashboard)")
@@ -190,6 +231,8 @@ def run_command(args: argparse.Namespace) -> int:
     if command == "status":
         print_status(args.db)
         return 0
+    if command == "ml":
+        return ml_command(cfg, args.ml_command)
     if command == "politicians":
         return asyncio.run(politicians_command(args))
     if command == "backtest":

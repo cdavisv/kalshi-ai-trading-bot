@@ -751,3 +751,48 @@ class TestCodexClientAccounting:
         assert logged.tokens_used == 10
         assert logged.market_id == "KXFOO"
         assert logged.strategy == "s"
+
+
+class TestCodexModelFallback:
+    """The plan can stop serving a model id; the CLI's own configured model is used instead."""
+
+    @pytest.mark.asyncio
+    async def test_retries_without_model_flag_when_the_plan_rejects_the_model(self, monkeypatch):
+        from src.clients import codex_client as module
+
+        monkeypatch.delenv("CODEX_CLI_MODEL", raising=False)
+        monkeypatch.setattr(module, "_UNSUPPORTED_CLI_MODELS", set())
+        client = _make_client()
+        rejected = _FakeProcess(
+            stdout=(json.dumps({"type": "error", "message": json.dumps({"error": {"message": "The 'gpt-5.4' model is not supported when using Codex with a ChatGPT account.", "code": "model_not_found"}})}) + "\n").encode(),
+            returncode=1,
+        )
+        good = _FakeProcess(stdout=json.dumps({"content": "ok"}).encode(), returncode=0)
+        create_mock = AsyncMock(side_effect=[rejected, good, good])
+        with patch("src.clients.codex_client.asyncio.create_subprocess_exec", create_mock):
+            assert await client.get_completion("hi", model="codex/gpt-5.4") == "ok"
+            assert await client.get_completion("hi again", model="codex/gpt-5.4") == "ok"
+
+        first, second, third = (call.args for call in create_mock.await_args_list)
+        assert "--model" in first and "gpt-5.4" in first
+        assert "--model" not in second
+        assert "--model" not in third, "the rejection is remembered for the rest of the process"
+
+    @pytest.mark.asyncio
+    async def test_cli_model_override_and_reported_error(self, monkeypatch):
+        from src.clients import codex_client as module
+
+        monkeypatch.setattr(module, "_UNSUPPORTED_CLI_MODELS", set())
+        monkeypatch.setenv("CODEX_CLI_MODEL", "default")
+        assert module._cli_model_argument("codex/gpt-5.4") is None
+        monkeypatch.setenv("CODEX_CLI_MODEL", "some-model")
+        assert module._cli_model_argument("codex/gpt-5.4") == "some-model"
+
+        client = _make_client()
+        limited = _FakeProcess(
+            stdout=(json.dumps({"type": "turn.failed", "error": {"message": "You've hit your usage limit."}}) + "\n").encode(),
+            returncode=1,
+        )
+        with patch("src.clients.codex_client.asyncio.create_subprocess_exec", AsyncMock(return_value=limited)):
+            _stdout, stderr, rc = await client._invoke_cli(prompt="hi", model="codex/gpt-5.4")
+        assert rc == 1 and "usage limit" in stderr

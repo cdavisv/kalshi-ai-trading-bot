@@ -76,7 +76,19 @@ export type StocksPayload = {
     momentumRank: number | null;
     aboveTrend: boolean;
     newsScore: number | null;
+    mlScore?: number | null;
   }>;
+  mlModel?: null | {
+    trainedAt: string | null;
+    hasSkill: boolean;
+    horizonDays: number;
+    auc: number | null;
+    baseRatePct: number | null;
+    topHitRatePct: number | null;
+    topExcessPct: number | null;
+    testRows: number;
+    symbols: number;
+  };
   closedTrades: Array<{
     id: number;
     symbol: string;
@@ -317,4 +329,37 @@ export function describeAgent(agent: AgentStatus): { label: string; tone: "posit
     default:
       return { label: "Agent stopped", tone: "negative" };
   }
+}
+
+export type ReviewsPayload = {
+  available: boolean;
+  generatedAt: string;
+  providers: Array<{ reviewer: string; label: string; model: string; configured: boolean; setup: string | null }>;
+  lastRunAt: string | null;
+  counts: { verified: number; flagged: number; mixed: number; partial: number; pending: number };
+  kinds: Array<{ kind: string; label: string; model: string; reviewed: number; flagged: number }>;
+  reviews: Array<{
+    ref: string;
+    kind: string;
+    kindLabel: string;
+    title: string;
+    action: string;
+    reason: string;
+    decidedAt: string | null;
+    consensus: "verified" | "flagged" | "mixed" | "partial" | "pending";
+    verdicts: Array<{
+      reviewer: string;
+      model: string;
+      verdict: "agree" | "disagree" | "uncertain" | null;
+      confidence: number | null;
+      summary: string;
+      concerns: string[];
+      error: string | null;
+      reviewedAt: string | null;
+    }>;
+  }>;
+};
+
+export async function getReviews() {
+  return fetchApi<ReviewsPayload>("/api/reviews");
 }

@@ -159,7 +159,8 @@ export function getStocksPayload() {
     decisions: [] as Array<Record<string, unknown>>,
     watchlist: [] as Array<Record<string, unknown>>,
     closedTrades: [] as Array<Record<string, unknown>>,
-    news: [] as Array<Record<string, unknown>>
+    news: [] as Array<Record<string, unknown>>,
+    mlModel: null as null | Record<string, unknown>
   };
 
   return withDb(file, empty, (db) => {
@@ -272,7 +273,8 @@ export function getStocksPayload() {
         momentumPct: numOrNull(signals.momentum) === null ? null : num(signals.momentum) * 100,
         momentumRank: numOrNull(signals.momentum_rank),
         aboveTrend: Boolean(signals.above_trend),
-        newsScore: numOrNull(signals.news)
+        newsScore: numOrNull(signals.news),
+        mlScore: numOrNull(signals.ml_score)
       };
     });
 
@@ -301,6 +303,7 @@ export function getStocksPayload() {
 
     const review = kv(db, "last_review");
     const regime = kv(db, "regime");
+    const ml = kv(db, "ml_model");
     return {
       available: true,
       generatedAt: new Date().toISOString(),
@@ -331,7 +334,20 @@ export function getStocksPayload() {
       decisions,
       watchlist,
       closedTrades,
-      news
+      news,
+      mlModel: ml && ml.trained
+        ? {
+            trainedAt: iso(ml.trained_ts),
+            hasSkill: Boolean(ml.has_skill),
+            horizonDays: num(ml.horizon_days, 10),
+            auc: numOrNull(ml.auc),
+            baseRatePct: numOrNull(ml.base_rate) === null ? null : num(ml.base_rate) * 100,
+            topHitRatePct: numOrNull(ml.top_quintile_hit_rate) === null ? null : num(ml.top_quintile_hit_rate) * 100,
+            topExcessPct: numOrNull(ml.top_quintile_excess) === null ? null : num(ml.top_quintile_excess) * 100,
+            testRows: num(ml.test_rows),
+            symbols: num(ml.symbols)
+          }
+        : null
     };
   });
 }
@@ -759,3 +775,139 @@ export function getFollowPayload() {
 
 export type StocksPayload = ReturnType<typeof getStocksPayload>;
 export type FollowPayload = ReturnType<typeof getFollowPayload>;
+
+export function reviewDatabasePath(): string {
+  return resolvePath("REVIEW_DB_PATH", "agent_reviews.db");
+}
+
+const REVIEWERS = ["claude", "chatgpt"] as const;
+
+function reviewConsensus(verdicts: Array<{ verdict: string | null; error: string | null }>): string {
+  const answered = verdicts.filter((v) => !v.error && v.verdict);
+  if (!answered.length) {
+    return "pending";
+  }
+  if (answered.some((v) => v.verdict === "disagree")) {
+    return "flagged";
+  }
+  if (answered.some((v) => v.verdict === "uncertain")) {
+    return "mixed";
+  }
+  return answered.length >= 2 && answered.length === verdicts.length ? "verified" : "partial";
+}
+
+/** Claude + ChatGPT second opinions on paper trades (written by `python cli.py review run`). */
+export function getReviewsPayload() {
+  const file = reviewDatabasePath();
+  const empty = {
+    available: false,
+    generatedAt: new Date().toISOString(),
+    providers: REVIEWERS.map((reviewer) => ({
+      reviewer: reviewer as string,
+      label: reviewer === "claude" ? "Claude" : "ChatGPT",
+      model: "",
+      configured: false,
+      setup: null as string | null
+    })),
+    lastRunAt: null as string | null,
+    counts: { verified: 0, flagged: 0, mixed: 0, partial: 0, pending: 0 },
+    kinds: [] as Array<{ kind: string; label: string; model: string; reviewed: number; flagged: number }>,
+    reviews: [] as Array<{
+      ref: string;
+      kind: string;
+      kindLabel: string;
+      title: string;
+      action: string;
+      reason: string;
+      decidedAt: string | null;
+      consensus: string;
+      verdicts: Array<{
+        reviewer: string;
+        model: string;
+        verdict: string | null;
+        confidence: number | null;
+        summary: string;
+        concerns: string[];
+        error: string | null;
+        reviewedAt: string | null;
+      }>;
+    }>
+  };
+
+  return withDb(file, empty, (db) => {
+    const providersRow = all(db, "SELECT value_json FROM kv WHERE key = 'providers'")[0];
+    const providerList = providersRow ? json<Row[]>(providersRow.value_json, []) : [];
+    const providers = providerList.length
+      ? providerList.map((row) => ({
+          reviewer: str(row.reviewer),
+          label: str(row.label) || str(row.reviewer),
+          model: str(row.model),
+          configured: Boolean(row.configured),
+          setup: str(row.setup) || null
+        }))
+      : empty.providers;
+    const kindInfo = kv(db, "kinds") ?? {};
+    const lastRun = kv(db, "last_run");
+    const verdictRows = all(db, "SELECT * FROM verdicts ORDER BY reviewer");
+    const byRef = new Map<string, Row[]>();
+    for (const row of verdictRows) {
+      const key = str(row.ref);
+      byRef.set(key, [...(byRef.get(key) ?? []), row]);
+    }
+    const counts = { verified: 0, flagged: 0, mixed: 0, partial: 0, pending: 0 };
+    const perKind = new Map<string, { reviewed: number; flagged: number }>();
+    const reviews = all(db, "SELECT * FROM subjects ORDER BY decided_ts DESC LIMIT 200").map((row) => {
+      const verdicts = (byRef.get(str(row.ref)) ?? []).map((v) => ({
+        reviewer: str(v.reviewer),
+        model: str(v.model),
+        verdict: str(v.verdict) || null,
+        confidence: numOrNull(v.confidence),
+        summary: str(v.summary),
+        concerns: json<string[]>(v.concerns_json, []),
+        error: str(v.error) || null,
+        reviewedAt: iso(v.created_ts)
+      }));
+      const consensus = reviewConsensus(verdicts);
+      counts[consensus as keyof typeof counts] += 1;
+      const kind = str(row.kind);
+      const tally = perKind.get(kind) ?? { reviewed: 0, flagged: 0 };
+      if (consensus !== "pending") {
+        tally.reviewed += 1;
+      }
+      if (consensus === "flagged") {
+        tally.flagged += 1;
+      }
+      perKind.set(kind, tally);
+      const info = (kindInfo as Record<string, Row | undefined>)[kind];
+      return {
+        ref: str(row.ref),
+        kind,
+        kindLabel: str(info?.label) || kind,
+        title: str(row.title),
+        action: str(row.action),
+        reason: str(row.reason),
+        decidedAt: iso(row.decided_ts),
+        consensus,
+        verdicts
+      };
+    });
+    const kinds = Object.entries(kindInfo as Record<string, Row>).map(([kind, info]) => ({
+      kind,
+      label: str(info.label) || kind,
+      model: str(info.model),
+      reviewed: perKind.get(kind)?.reviewed ?? 0,
+      flagged: perKind.get(kind)?.flagged ?? 0
+    }));
+    return {
+      available: true,
+      generatedAt: new Date().toISOString(),
+      providers,
+      lastRunAt: iso(lastRun?.ts),
+      counts,
+      kinds,
+      reviews: reviews.slice(0, 60)
+    };
+  });
+}
+
+export type ReviewsPayload = ReturnType<typeof getReviewsPayload>;

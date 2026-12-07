@@ -38,6 +38,7 @@ import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence
 
+from src.ml import stock_model
 from src.stocks import congress as cg
 from src.stocks import indicators as ind
 from src.stocks.broker import MAIN, SHADOW, OrderRejected, PaperBroker, Position
@@ -251,6 +252,18 @@ class StockAgent:
                 closes.append(px)
         return closes
 
+    def ml_score(self, symbol: str) -> Optional[float]:
+        """ML model's chance that ``symbol`` beats the benchmark over the next two weeks (advisory)."""
+        if symbol == BENCHMARK:
+            return None
+        model = stock_model.get_model()
+        if model is None:
+            return None
+        bench = {b.ts: b.close for b in self.daily(BENCHMARK)}
+        pairs = [(b.close, bench[b.ts]) for b in self.daily(symbol) if b.ts in bench]
+        score = model.predict([p[0] for p in pairs], [p[1] for p in pairs])
+        return None if score is None else round(score, 4)
+
     def news_score(self, symbol: str) -> float:
         return symbol_sentiment(self.broker, symbol, self.now)
 
@@ -297,7 +310,8 @@ class StockAgent:
             return None
         tag = " [trial]" if book == SHADOW else ""
         self.log(sleeve, "buy", f"Bought {pos.qty:g} {symbol} @ ${quote.price:,.2f}{tag} - {reason}", symbol,
-                 {"notional": round(notional, 2), "price": quote.price, "stop": stop_price, "book": book})
+                 {"notional": round(notional, 2), "price": quote.price, "stop": stop_price, "book": book,
+                  "reason": reason, "ml_score": self.ml_score(symbol), "news": round(self.news_score(symbol), 3)})
         return pos
 
     def _raise_cash_from_core(self, needed: float) -> None:
@@ -439,6 +453,7 @@ class StockAgent:
             signals = {
                 "momentum": ind.momentum(self.closes(sym), cfg.mom_lookback, cfg.mom_skip), "momentum_rank": rank.get(sym),
                 "rsi2": rsi2, "above_trend": above, "news": news, "verdict": verdict, "reviewed_ts": self.now,
+                "ml_score": self.ml_score(sym),
             }
             bars = self.daily(sym)
             prev_close = q.prev_close
@@ -447,6 +462,7 @@ class StockAgent:
                 prev_close = last.close if to_ny(last.ts).date().isoformat() < self.day else (bars[-2].close if len(bars) > 1 else prev_close)
             self.broker.upsert_quote(sym, q.price, q.ts, prev_close, q.name, signals)
         self.broker.set_state("last_review", {"ts": self.now, "symbols": len(cfg.universe)}, self.now)
+        self.broker.set_state("ml_model", stock_model.describe(stock_model.get_model()), self.now)
 
     async def tick(self) -> Dict[str, Any]:
         """Run one decision cycle. Safe to call at any time; idles when closed."""

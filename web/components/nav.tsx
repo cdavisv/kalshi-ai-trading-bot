@@ -11,7 +11,10 @@ type NavGroup = { label: string; links: NavLink[] };
 export const NAV_GROUPS: NavGroup[] = [
   {
     label: "Desk",
-    links: [{ href: "/", label: "Overview", icon: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z" }]
+    links: [
+      { href: "/", label: "Overview", icon: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z" },
+      { href: "/reviews", label: "AI Review", icon: "M4 5h11v8H8l-4 3zM10 16h7l3 3v-9h-2" }
+    ]
   },
   {
     label: "Kalshi",

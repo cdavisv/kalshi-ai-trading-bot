@@ -2434,6 +2434,10 @@ def main() -> None:
         from src.stocks.cli import main as stocks_main
 
         raise SystemExit(stocks_main(sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1] == "review":
+        from src.review.cli import main as review_main
+
+        raise SystemExit(review_main(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == "follow":
         from src.follow.cli import main as follow_main
 

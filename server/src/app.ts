@@ -23,7 +23,7 @@ import {
   submitLiveTradeDecisionFeedbackPayload
 } from "./services/dashboardService.js";
 import { queueAnalysisRequest } from "./services/analysisService.js";
-import { getFollowPayload, getPoliticiansPayload, getStocksPayload, getWeatherPayload } from "./services/stocksService.js";
+import { getFollowPayload, getPoliticiansPayload, getReviewsPayload, getStocksPayload, getWeatherPayload } from "./services/stocksService.js";
 import { liveStreamHub } from "./services/liveStreamHub.js";
 import { buildDashboardOrigins } from "./corsOrigins.js";
 
@@ -238,6 +238,7 @@ export async function buildServer() {
   app.get("/api/follow", async () => getFollowPayload());
   app.get("/api/politicians", async () => getPoliticiansPayload());
   app.get("/api/weather", async () => getWeatherPayload());
+  app.get("/api/reviews", async () => getReviewsPayload());
   app.put("/api/quick-flip/config", async (request, reply) => {
     if (!enforceDashboardMutationAuth(request, reply)) {
       return;
