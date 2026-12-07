@@ -234,6 +234,11 @@ class UnifiedTradingBot:
                     )
                 )
 
+            from src.review.job import auto_review_enabled
+
+            if auto_review_enabled():
+                self.background_tasks.append(asyncio.create_task(self._run_agent_reviews()))
+
             # Setup shutdown handler
             def signal_handler():
                 self.logger.info("Shutdown signal received")
@@ -482,6 +487,30 @@ class UnifiedTradingBot:
                 await asyncio.sleep(interval_seconds)
             except Exception as e:
                 self.logger.error(f"Error in settlement backfill: {e}")
+                await asyncio.sleep(600)
+
+    async def _run_agent_reviews(self):
+        """
+        Background task: Claude + ChatGPT second opinions on recent paper trades.
+
+        Advisory only. Enabled with REVIEW_AUTO_ENABLED=true; a reviewer that is
+        not set up or fails leaves the trade pending and is asked again later.
+        """
+        from src.review.job import auto_review_interval_seconds, run_review_cycle
+
+        while not self.shutdown_event.is_set():
+            try:
+                summary = await run_review_cycle()
+                self.logger.info(
+                    "Agent review cycle complete",
+                    candidates=summary.get("candidates"),
+                    reviewed=summary.get("reviewed"),
+                    waiting=summary.get("waiting"),
+                    reviewers_ready=summary.get("reviewers_ready"),
+                )
+                await asyncio.sleep(auto_review_interval_seconds())
+            except Exception as e:
+                self.logger.error(f"Error in agent review cycle: {e}")
                 await asyncio.sleep(600)
 
     async def run(self):

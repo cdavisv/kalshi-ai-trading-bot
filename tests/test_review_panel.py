@@ -230,3 +230,56 @@ def test_kalshi_subjects_cover_weather_and_event_positions(tmp_path):
 def test_sources_return_nothing_for_a_missing_database(tmp_path):
     assert stock_subjects(str(tmp_path / "nope.db")) == []
     assert kalshi_subjects(str(tmp_path / "nope.db")) == []
+
+
+def _one_buy_stock_db(tmp_path):
+    path = str(tmp_path / "stocks_job.db")
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        "CREATE TABLE decisions(id INTEGER PRIMARY KEY, ts REAL, sleeve TEXT, symbol TEXT, action TEXT, detail TEXT, data_json TEXT);"
+        "CREATE TABLE quotes(symbol TEXT PRIMARY KEY, name TEXT, signals_json TEXT);"
+        "CREATE TABLE kv(key TEXT PRIMARY KEY, value_json TEXT);"
+    )
+    conn.execute("INSERT INTO decisions VALUES (1, 100.0, 'momentum', 'AAPL', 'buy', 'Bought 5 AAPL', ?)",
+                 (json.dumps({"price": 100.0, "notional": 500.0, "book": "main"}),))
+    conn.commit()
+    conn.close()
+    return path
+
+
+async def test_review_cycle_reviews_new_trades_once(tmp_path):
+    from src.review.job import run_review_cycle
+
+    store = ReviewStore(str(tmp_path / "reviews.db"))
+    reviewers = [_FakeReviewer("claude", "agree"), _FakeReviewer("chatgpt", "agree")]
+    kwargs = dict(reviewers=reviewers, store=store, stock_db=_one_buy_stock_db(tmp_path), kalshi_db=str(tmp_path / "none.db"))
+    first = await run_review_cycle(**kwargs)
+    second = await run_review_cycle(**kwargs)
+    assert first["reviewed"] == 1 and "results" not in first
+    assert second["reviewed"] == 0
+    assert [r.calls for r in reviewers] == [1, 1]
+    store.close()
+
+
+async def test_review_cycle_spends_nothing_when_no_reviewer_is_set_up(tmp_path):
+    from src.review.job import run_review_cycle
+
+    store = ReviewStore(str(tmp_path / "reviews.db"))
+    reviewers = [_FakeReviewer("claude", available=False), _FakeReviewer("chatgpt", available=False)]
+    summary = await run_review_cycle(reviewers=reviewers, store=store, stock_db=_one_buy_stock_db(tmp_path), kalshi_db=str(tmp_path / "none.db"))
+    assert summary["reviewed"] == 0 and summary["waiting"] == 1
+    assert [r.calls for r in reviewers] == [0, 0]
+    store.close()
+
+
+def test_auto_review_is_off_unless_switched_on(monkeypatch):
+    from src.review import job
+
+    monkeypatch.delenv("REVIEW_AUTO_ENABLED", raising=False)
+    assert job.auto_review_enabled() is False
+    monkeypatch.setenv("REVIEW_AUTO_ENABLED", "true")
+    monkeypatch.setenv("REVIEW_INTERVAL_MINUTES", "1")
+    monkeypatch.setenv("REVIEW_AUTO_LIMIT", "junk")
+    assert job.auto_review_enabled() is True
+    assert job.auto_review_interval_seconds() == 300
+    assert job.auto_review_limit() == 5

@@ -102,6 +102,30 @@ async def _resolve_market_fee_metadata(
         return metadata
 
 
+async def _fetch_market_for_tracking(kalshi_client: KalshiClient, market_id: str) -> dict:
+    """
+    Return the market, falling back to Kalshi's historical archive.
+
+    Kalshi moves old settled markets out of the live endpoint, which then
+    answers 404. Without the fallback a position in such a market could never
+    be settled and stayed "open" forever.
+    """
+    try:
+        response = await kalshi_client.get_market(market_id)
+        market = (response or {}).get("market") or {}
+        if market:
+            return market
+    except Exception as exc:
+        if "404" not in str(exc) and "not_found" not in str(exc):
+            raise
+    try:
+        response = await kalshi_client.get_historical_market(market_id)
+    except Exception:
+        return {}
+    market = response.get("market") if isinstance(response, dict) else None
+    return market if isinstance(market, dict) else {}
+
+
 async def should_exit_position(
     position: Position,
     current_yes_price: float,
@@ -392,8 +416,7 @@ async def run_tracking(
                 if position.strategy in {"quick_flip_scalping", "market_making"}:
                     continue
 
-                market_response = await kalshi_client.get_market(position.market_id)
-                market_data = market_response.get("market", {})
+                market_data = await _fetch_market_for_tracking(kalshi_client, position.market_id)
 
                 if not market_data:
                     logger.warning("Could not retrieve market data for %s. Skipping.", position.market_id)

@@ -169,3 +169,46 @@ async def test_run_tracking_closes_paper_position_with_fee_aware_pnl(
         settings.trading.live_trading_enabled = previous_live_mode
         if os.path.exists(db_path):
             os.remove(db_path)
+
+
+class _ArchiveOnlyClient:
+    """Live endpoint 404s; the historical archive has the settled market."""
+
+    def __init__(self, archived=None, live_error="HTTP 404: not_found"):
+        self.archived = archived
+        self.live_error = live_error
+        self.historical_calls = 0
+
+    async def get_market(self, ticker):
+        raise RuntimeError(self.live_error)
+
+    async def get_historical_market(self, ticker):
+        self.historical_calls += 1
+        if self.archived is None:
+            raise RuntimeError("HTTP 404: not_found")
+        return {"market": self.archived}
+
+
+async def test_tracking_falls_back_to_historical_archive():
+    from src.jobs.track import _fetch_market_for_tracking
+
+    client = _ArchiveOnlyClient({"ticker": "OLD-1", "status": "finalized", "result": "no"})
+    market = await _fetch_market_for_tracking(client, "OLD-1")
+    assert market["status"] == "finalized"
+    assert client.historical_calls == 1
+
+
+async def test_tracking_returns_empty_when_market_is_nowhere():
+    from src.jobs.track import _fetch_market_for_tracking
+
+    assert await _fetch_market_for_tracking(_ArchiveOnlyClient(None), "GONE-1") == {}
+
+
+async def test_tracking_does_not_hide_non_404_errors():
+    import pytest
+    from src.jobs.track import _fetch_market_for_tracking
+
+    client = _ArchiveOnlyClient({"status": "finalized"}, live_error="HTTP 500: server error")
+    with pytest.raises(RuntimeError):
+        await _fetch_market_for_tracking(client, "OLD-1")
+    assert client.historical_calls == 0

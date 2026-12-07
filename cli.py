@@ -1484,7 +1484,16 @@ def cmd_weather_scan(args: argparse.Namespace) -> None:
         from src.config.settings import settings
         from src.jobs.weather_scan import run_weather_scan
 
-        summary = await run_weather_scan(execute=bool(getattr(args, "trade", False)))
+        import contextlib
+        import sys
+
+        execute = bool(getattr(args, "trade", False))
+        if getattr(args, "json", False):
+            # Keep stdout pure JSON: anything logged during the scan goes to stderr.
+            with contextlib.redirect_stdout(sys.stderr):
+                summary = await run_weather_scan(execute=execute)
+        else:
+            summary = await run_weather_scan(execute=execute)
 
         if getattr(args, "json", False):
             payload = {
@@ -1541,6 +1550,31 @@ def cmd_weather_scan(args: argparse.Namespace) -> None:
             )
         )
         print("=" * 96)
+
+    asyncio.run(_run())
+
+
+def cmd_settle(args: argparse.Namespace) -> None:
+    """Run one position-tracking pass so finished paper positions get settled."""
+
+    async def _run() -> None:
+        from src.config.settings import settings
+        from src.jobs.track import run_tracking
+        from src.utils.database import DatabaseManager
+
+        if bool(getattr(settings.trading, "live_trading_enabled", False)):
+            print("Live trading is enabled; 'settle' only runs for paper positions. Nothing was done.")
+            return
+        db = DatabaseManager()
+        await db.initialize()
+        before = await db.get_open_non_live_positions()
+        await run_tracking(db)
+        after = await db.get_open_non_live_positions()
+        still_open = {p.id for p in after}
+        closed = [p for p in before if p.id not in still_open]
+        print(f"Paper positions checked: {len(before)}  closed: {len(closed)}  still open: {len(after)}")
+        for p in closed:
+            print(f"  closed  {p.market_id:<32}{p.side:<5}qty {p.quantity:g} @ {p.entry_price * 100:.0f}c")
 
     asyncio.run(_run())
 
@@ -2222,6 +2256,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_wml_predict = weather_ml_sub.add_parser("predict", help="Corrected highs/lows for every station")
     p_wml_predict.add_argument("--days-ahead", type=int, default=3, help="How many days ahead (1-5)")
     p_weather_ml.set_defaults(func=cmd_weather_ml)
+
+    # --- settle ---
+    p_settle = subparsers.add_parser(
+        "settle",
+        help="Settle finished paper positions (one tracking pass)",
+        description=(
+            "Check every open paper position once and close the ones whose "
+            "market has resolved, recording the result. Paper only."
+        ),
+    )
+    p_settle.set_defaults(func=cmd_settle)
 
     # --- weather-scan-readiness ---
     p_weather_scan_ready = subparsers.add_parser(
