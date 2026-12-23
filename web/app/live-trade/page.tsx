@@ -228,9 +228,9 @@ function resolveRuntimeBanner(source: unknown): RuntimeBanner {
           ? "Treat this page as production-sensitive. The Python worker may place real Kalshi orders when manual actions or scheduled execution paths fire."
           : "This page is inferring live mode from dashboard environment defaults, not a verified worker heartbeat. Confirm the active Python process before assuming real orders are enabled.",
       containerClassName:
-        "rounded-[28px] border-2 border-rose-300 bg-rose-50/90 p-6 shadow-panel",
-      titleClassName: "text-2xl font-semibold text-rose-900",
-      bodyClassName: "max-w-3xl text-sm leading-6 text-rose-800",
+        "rounded-[28px] border-2 border-red-300 bg-red-50/90 p-6 shadow-panel",
+      titleClassName: "text-2xl font-semibold text-red-900",
+      bodyClassName: "max-w-3xl text-sm leading-6 text-red-800",
       modeTone: isVerifiedWorkerMode ? "negative" : "warning",
     };
   }

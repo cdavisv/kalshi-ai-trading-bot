@@ -757,7 +757,7 @@ function LiveTradeDecisionFeedback({
         disabled={mutation.isPending}
         className={`rounded-full border px-3 py-1.5 text-xs font-semibold transition disabled:cursor-not-allowed disabled:border-slate-200 disabled:text-slate-400 ${
           activeFeedback === "down"
-            ? "border-rose-300 bg-rose-50 text-rose-700"
+            ? "border-red-300 bg-red-50 text-red-700"
             : "border-slate-200 bg-white text-slate-600 hover:border-signal hover:text-signal"
         }`}
       >
@@ -765,7 +765,7 @@ function LiveTradeDecisionFeedback({
       </button>
       <span className="text-xs text-slate-500">{feedbackStatus}</span>
       {mutation.error ? (
-        <span className="text-xs text-rose-700">
+        <span className="text-xs text-red-700">
           {mutation.error instanceof Error
             ? mutation.error.message
             : "Failed to save dashboard feedback."}
@@ -983,7 +983,7 @@ export function LiveTradeDecisionsPanel({
         </div>
 
         {fallbackError ? (
-          <p className="mt-3 text-sm text-rose-700">{fallbackError}</p>
+          <p className="mt-3 text-sm text-red-700">{fallbackError}</p>
         ) : null}
       </div>
 
@@ -1069,7 +1069,7 @@ export function LiveTradeDecisionsPanel({
           <p className="text-xs uppercase tracking-[0.24em] text-slate-500">
             Tagged live
           </p>
-          <p className="mt-2 text-2xl font-semibold text-rose-700">
+          <p className="mt-2 text-2xl font-semibold text-red-700">
             {liveCount}
           </p>
         </div>
@@ -1286,7 +1286,7 @@ export function LiveTradeDecisionsPanel({
                 </div>
 
                 {record.error ? (
-                  <div className="mt-4 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">
+                  <div className="mt-4 rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
                     {record.error}
                   </div>
                 ) : null}

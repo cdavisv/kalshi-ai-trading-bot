@@ -479,6 +479,19 @@ class WeatherConfig:
         default_factory=lambda: float(os.getenv("WEATHER_REQUEST_TIMEOUT_SECONDS", "8.0"))
     )
 
+    # Machine-learning station correction (``src/ml/weather_model.py``): a
+    # model trained on each station's past forecast errors. Its probability
+    # is blended with the ensemble's for day-ahead-and-later temperature
+    # buckets, and only while it beats the plain forecast on unseen history.
+    ml_enabled: bool = field(default_factory=lambda: _get_bool_env("WEATHER_ML_ENABLED", True))
+    ml_blend_weight: float = field(
+        default_factory=lambda: float(os.getenv("WEATHER_ML_BLEND_WEIGHT", "0.5"))
+    )
+    # Retrain in the background once the saved model is this old.
+    ml_retrain_days: float = field(
+        default_factory=lambda: float(os.getenv("WEATHER_ML_RETRAIN_DAYS", "7"))
+    )
+
     # ------------------------------------------------------------------
     # Weather scan job (`python cli.py weather-scan`): sweeps every open
     # weather event with the deterministic model — no LLM calls — and
@@ -507,6 +520,15 @@ class WeatherConfig:
     )
     scan_max_positions: int = field(
         default_factory=lambda: int(os.getenv("WEATHER_SCAN_MAX_POSITIONS", "5"))
+    )
+    # Do not bet NO against the bucket the market thinks most likely, nor
+    # against any bucket the market gives at least this YES chance. The model
+    # lost 5 of 7 such fades in paper trading (2026-06 to 2026-12).
+    scan_block_fade_favorite: bool = field(
+        default_factory=lambda: _get_bool_env("WEATHER_SCAN_BLOCK_FADE_FAVORITE", True)
+    )
+    scan_max_fade_market_yes: float = field(
+        default_factory=lambda: float(os.getenv("WEATHER_SCAN_MAX_FADE_MARKET_YES", "0.25"))
     )
     # Execute scan candidates as paper positions when enabled. Live
     # execution additionally requires LIVE_TRADING_ENABLED and
@@ -1246,6 +1268,9 @@ class Settings:
 
         if self.weather.max_lead_days < 0:
             raise ValueError("WEATHER_MAX_LEAD_DAYS must be non-negative")
+
+        if not (0.0 <= self.weather.ml_blend_weight <= 1.0):
+            raise ValueError("WEATHER_ML_BLEND_WEIGHT must be between 0 and 1")
 
         if not (0.0 <= self.weather.nws_blend_weight <= 1.0):
             raise ValueError("WEATHER_NWS_BLEND_WEIGHT must be between 0 and 1")

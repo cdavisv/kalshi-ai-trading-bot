@@ -160,6 +160,43 @@ def _event_sort_key(markets: List[Dict[str, Any]]) -> float:
     return best
 
 
+def _market_yes_estimate(market: Dict[str, Any]) -> Optional[float]:
+    """The market's YES probability for one bucket: the quote mid, or None if unquoted."""
+    from src.utils.kalshi_normalization import get_market_prices
+
+    yes_bid, yes_ask, _no_bid, _no_ask = get_market_prices(market)
+    if not (0.0 < yes_ask < 1.0):
+        return None
+    return (max(yes_bid, 0.0) + yes_ask) / 2.0
+
+
+def _event_market_view(markets: Sequence[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """
+    Where the market ranks each bucket of one event, by its YES price.
+
+    ``market_favorite`` marks the bucket (or tied buckets) the market thinks
+    most likely. The scan uses it to refuse betting NO against that bucket.
+    """
+    estimates = {
+        str(m.get("ticker") or ""): _market_yes_estimate(m)
+        for m in markets
+        if m.get("ticker")
+    }
+    priced = sorted(
+        ((p, t) for t, p in estimates.items() if p is not None), reverse=True
+    )
+    top = priced[0][0] if priced else None
+    view: Dict[str, Dict[str, Any]] = {}
+    for rank, (price, ticker) in enumerate(priced, start=1):
+        view[ticker] = {
+            "market_yes_estimate": round(price, 4),
+            "market_yes_rank": rank,
+            "market_favorite": top is not None and price >= top - 1e-9,
+            "event_bucket_count": len(priced),
+        }
+    return view
+
+
 def _evaluate_event_probabilities(
     *,
     event_ticker: str,
@@ -175,6 +212,7 @@ def _evaluate_event_probabilities(
 
     by_ticker = {str(m.get("ticker") or ""): m for m in markets}
     candidates: List[WeatherScanCandidate] = []
+    market_view = _event_market_view(markets)
 
     for ticker, entry in probabilities.items():
         market = by_ticker.get(str(ticker))
@@ -184,6 +222,7 @@ def _evaluate_event_probabilities(
         if quality < min_quality:
             continue
         diagnostics = dict(entry.get("diagnostics") or {})
+        diagnostics.update(market_view.get(str(ticker), {}))
         lead_days = float(diagnostics.get("lead_days") or 0.0)
         if lead_days > max_lead_days:
             continue
@@ -301,6 +340,38 @@ async def _current_position_exposures(db_manager) -> Dict[str, float]:
     return exposures
 
 
+def _fade_guard_reason(candidate: WeatherScanCandidate) -> Optional[str]:
+    """
+    Why a NO bet against a bucket the market rates as a real contender is refused.
+
+    Paper record to 2026-12-08: the scan bought NO on 7 buckets the market
+    priced at 17-57% YES, with the model 74-99% sure they would miss. Five of
+    the seven hit. Until the model shows it can beat the market here, the scan
+    does not fade the market's favourite bucket, or any bucket the market
+    gives at least ``scan_max_fade_market_yes`` to happen. Returns None when
+    the candidate may proceed.
+    """
+    if candidate.side != "NO":
+        return None
+    diagnostics = candidate.diagnostics or {}
+    if bool(getattr(settings.weather, "scan_block_fade_favorite", True)) and diagnostics.get(
+        "market_favorite"
+    ):
+        return "market favourite bucket"
+    max_fade = float(getattr(settings.weather, "scan_max_fade_market_yes", 0.25) or 0.0)
+    if max_fade <= 0:
+        return None
+    # Buying NO at this ask means paying for a YES bid of 1 - ask: the market
+    # gives the bucket at least that chance. Use the quote mid when known.
+    market_yes = diagnostics.get("market_yes_estimate")
+    if market_yes is None:
+        market_yes = 1.0 - candidate.entry_price
+    market_yes = max(float(market_yes), 1.0 - candidate.entry_price)
+    if market_yes >= max_fade:
+        return f"market gives the bucket {market_yes:.0%} (limit {max_fade:.0%})"
+    return None
+
+
 async def _execute_candidate(
     *,
     db_manager,
@@ -343,6 +414,16 @@ async def _execute_candidate(
             model_probability=candidate.side_win_probability,
             entry_price=candidate.entry_price,
             disagreement=round(disagreement, 3),
+        )
+        return False
+    fade_reason = _fade_guard_reason(candidate)
+    if fade_reason:
+        logger.info(
+            "Weather-scan fade guard refused candidate",
+            market_ticker=candidate.market_ticker,
+            reason=fade_reason,
+            entry_price=candidate.entry_price,
+            model_probability=candidate.side_win_probability,
         )
         return False
 

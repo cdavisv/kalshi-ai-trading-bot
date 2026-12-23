@@ -22,7 +22,7 @@ export default function DashboardError({
       <h2 className="mt-2 break-words text-xl font-semibold text-steel">
         This page could not be loaded
       </h2>
-      <p className="mt-3 break-words rounded-2xl border border-rose-100 bg-rose-50 px-4 py-3 text-sm text-rose-800">
+      <p className="mt-3 break-words rounded-2xl border border-red-100 bg-red-50 px-4 py-3 text-sm text-red-800">
         {error.message || "An unexpected error occurred while loading dashboard data."}
       </p>
       <p className="mt-3 text-sm text-slate-500">

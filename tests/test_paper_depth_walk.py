@@ -92,6 +92,98 @@ def test_weather_scan_refuses_implausible_candidates_before_touching_the_account
     assert opened is False
 
 
+def _event_markets():
+    # Market favourite: B64.5 at ~45c YES. B66.5 is a contender at ~30c, B68.5 a long shot at ~8c.
+    return [
+        {"ticker": "KXHIGHNY-26NOV18-B64.5", "yes_bid_dollars": "0.4400", "yes_ask_dollars": "0.4600"},
+        {"ticker": "KXHIGHNY-26NOV18-B66.5", "yes_bid_dollars": "0.2900", "yes_ask_dollars": "0.3100"},
+        {"ticker": "KXHIGHNY-26NOV18-B68.5", "yes_bid_dollars": "0.0700", "yes_ask_dollars": "0.0900"},
+        {"ticker": "KXHIGHNY-26NOV18-T70", "yes_bid_dollars": "0.0000", "yes_ask_dollars": "0.0000"},
+    ]
+
+
+def test_event_market_view_ranks_buckets_and_marks_the_favourite():
+    from src.jobs.weather_scan import _event_market_view
+
+    view = _event_market_view(_event_markets())
+    assert view["KXHIGHNY-26NOV18-B64.5"]["market_favorite"] is True
+    assert view["KXHIGHNY-26NOV18-B64.5"]["market_yes_rank"] == 1
+    assert view["KXHIGHNY-26NOV18-B66.5"]["market_favorite"] is False
+    assert view["KXHIGHNY-26NOV18-B68.5"]["market_yes_estimate"] == pytest.approx(0.08)
+    assert "KXHIGHNY-26NOV18-T70" not in view  # unquoted bucket is not ranked
+    assert view["KXHIGHNY-26NOV18-B68.5"]["event_bucket_count"] == 3
+
+
+def _no_candidate(ticker, entry_price, win_probability):
+    from src.jobs.weather_scan import _evaluate_event_probabilities
+
+    probabilities = {
+        ticker: {
+            "model_yes_probability": 1.0 - win_probability,
+            "quality": 0.9,
+            "method": "ensemble_cdf",
+            "diagnostics": {"lead_days": 1.0, "station_verified": True},
+        }
+    }
+    markets = [dict(m) for m in _event_markets()]
+    for market in markets:
+        yes_bid = float(market["yes_bid_dollars"])
+        market["no_ask_dollars"] = f"{1.0 - yes_bid:.4f}" if yes_bid > 0 else "0.0000"
+    candidates = _evaluate_event_probabilities(
+        event_ticker="KXHIGHNY-26NOV18", markets=markets, probabilities=probabilities,
+        min_quality=0.5, max_lead_days=6, min_net_edge=0.03,
+    )
+    assert len(candidates) == 1 and candidates[0].side == "NO"
+    assert candidates[0].entry_price == pytest.approx(entry_price)
+    return candidates[0]
+
+
+@pytest.mark.parametrize(
+    "ticker, entry_price, win_probability",
+    [
+        ("KXHIGHNY-26NOV18-B64.5", 0.56, 0.80),  # NO against the market favourite
+        ("KXHIGHNY-26NOV18-B66.5", 0.71, 0.90),  # NO against a 30% contender
+    ],
+)
+def test_weather_scan_refuses_to_fade_buckets_the_market_rates(ticker, entry_price, win_probability):
+    import asyncio
+
+    from src.jobs.weather_scan import _execute_candidate, _fade_guard_reason
+
+    class Untouchable:
+        def __getattr__(self, name):
+            raise AssertionError(f"guard should have refused before using {name}")
+
+    candidate = _no_candidate(ticker, entry_price, win_probability)
+    assert _fade_guard_reason(candidate)
+    opened = asyncio.run(
+        _execute_candidate(
+            candidate=candidate, market=_event_markets()[0],
+            db_manager=Untouchable(), kalshi_client=Untouchable(), live_mode=False,
+        )
+    )
+    assert opened is False
+
+
+def test_weather_scan_may_still_bet_no_on_a_long_shot_bucket():
+    from src.jobs.weather_scan import _fade_guard_reason
+
+    candidate = _no_candidate("KXHIGHNY-26NOV18-B68.5", 0.93, 0.99)
+    assert _fade_guard_reason(candidate) is None
+
+
+def test_fade_guard_without_market_view_falls_back_to_the_entry_price():
+    from dataclasses import replace
+
+    from src.jobs.weather_scan import _fade_guard_reason
+
+    base = _weather_candidate(0.60, 0.85)
+    # NO at 60c means the market gives the bucket at least 40%: refused.
+    assert _fade_guard_reason(replace(base, side="NO")) is not None
+    # YES bets are not affected by this guard.
+    assert _fade_guard_reason(base) is None
+
+
 def test_temperature_kind_follows_the_question_not_the_rules_boilerplate():
     from src.data.weather_adapter import _extract_temperature_kind
 

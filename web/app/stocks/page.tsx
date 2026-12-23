@@ -108,7 +108,7 @@ export default async function StocksPage() {
             <code>python cli.py stocks run</code>.{data.agent.error ? ` Last error: ${data.agent.error}` : ""}
           </p>
         ) : null}
-        <div className="mt-5 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        <div className="mt-5 grid gap-4 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-6">
           <StatCard label="Account value" value={formatMoney(account.equity)} helpText={`Started with ${formatMoney(account.startingCash)}`} />
           <StatCard
             label="Total gain"
@@ -122,13 +122,41 @@ export default async function StocksPage() {
             value={String(account.closedTrades)}
             helpText={account.closedTrades ? `${account.winRate.toFixed(0)}% won - ${signedMoney(account.realizedPnl)} realized` : "None yet"}
           />
+          <StatCard
+            label={`Vs ${data.benchmark?.symbol ?? "SPY"}`}
+            value={data.benchmark ? signedPercent(data.benchmark.accountReturnPct - data.benchmark.returnPct) : "-"}
+            tone={data.benchmark ? tone(data.benchmark.accountReturnPct - data.benchmark.returnPct) : "default"}
+            helpText={
+              data.benchmark
+                ? `Agent ${signedPercent(data.benchmark.accountReturnPct)}, index ${signedPercent(data.benchmark.returnPct)} since ${shortTime(data.benchmark.since).split(",")[0]}`
+                : "Compares with the index once the agent has run"
+            }
+          />
+          <StatCard
+            label="Worst drop"
+            value={`${(data.maxDrawdownPct ?? 0).toFixed(1)}%`}
+            tone={(data.maxDrawdownPct ?? 0) < -10 ? "negative" : "default"}
+            helpText="Largest fall from a peak"
+          />
         </div>
       </Panel>
 
       <div className="grid gap-6 xl:grid-cols-[2fr_1fr]">
         <Panel eyebrow="Performance" title="Account value over time">
           {data.equityCurve.length > 1 ? (
-            <LineChart title="" multiDay data={data.equityCurve} yAxisLabel="USD" color={account.totalReturn >= 0 ? "#0f766e" : "#be123c"} />
+            <LineChart
+              title=""
+              multiDay
+              data={data.equityCurve}
+              yAxisLabel="USD"
+              seriesName="Agent"
+              tone={account.totalReturn >= 0 ? "positive" : "negative"}
+              compare={
+                data.equityCurve.some((point) => point.benchmark != null)
+                  ? { name: `Same money in ${data.benchmark?.symbol ?? "SPY"}`, values: data.equityCurve.map((point) => point.benchmark ?? null) }
+                  : undefined
+              }
+            />
           ) : (
             <EmptyState title="No history yet" body="The chart fills in as the agent runs during market hours." />
           )}
@@ -180,7 +208,17 @@ export default async function StocksPage() {
       <Panel eyebrow="Review log" title="Every stock, what the agent concluded, and when">
         {data.watchlist.length ? (
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[720px] text-sm">
+            <p className="mb-3 text-xs leading-5 text-slate-500">
+              {data.mlModel
+                ? `ML score is a model's estimate of the chance a stock beats the S&P 500 over the next ${data.mlModel.horizonDays} trading days. ` +
+                  (data.mlModel.auc === null
+                    ? "It has not been tested on unseen data yet."
+                    : data.mlModel.hasSkill
+                      ? `On ${data.mlModel.testRows.toLocaleString()} examples it never saw, its top picks beat the index ${data.mlModel.topHitRatePct?.toFixed(0)}% of the time (all stocks ${data.mlModel.baseRatePct?.toFixed(0)}%).`
+                      : `On ${data.mlModel.testRows.toLocaleString()} examples it never saw it did no better than chance (accuracy score ${data.mlModel.auc.toFixed(2)}, where 0.50 is a coin flip), so it is shown for reference and does not drive trades.`)
+                : "ML score appears once the model is trained: python cli.py stocks ml train"}
+            </p>
+            <table className="w-full min-w-[780px] text-sm">
               <thead>
                 <tr className="text-left text-xs uppercase tracking-[0.18em] text-slate-400">
                   <th className="pb-2 pr-3 font-semibold">Stock</th>
@@ -189,6 +227,7 @@ export default async function StocksPage() {
                   <th className="pb-2 pr-3 font-semibold">Conclusion</th>
                   <th className="pb-2 pr-3 text-right font-semibold">6-mo trend</th>
                   <th className="pb-2 pr-3 text-right font-semibold">News</th>
+                  <th className="pb-2 pr-3 text-right font-semibold" title="Machine-learning model: chance this stock beats the S&P 500 over the next two weeks">ML score</th>
                   <th className="pb-2 font-semibold">Reviewed</th>
                 </tr>
               </thead>
@@ -206,6 +245,7 @@ export default async function StocksPage() {
                     <td className={`py-2 pr-3 text-right tabular-nums ${gainClass(w.newsScore ?? 0)}`}>
                       {w.newsScore === null || w.newsScore === 0 ? "-" : w.newsScore > 0.15 ? "positive" : w.newsScore < -0.15 ? "negative" : "mixed"}
                     </td>
+                    <td className="py-2 pr-3 text-right tabular-nums text-slate-600">{w.mlScore === null || w.mlScore === undefined ? "-" : `${(w.mlScore * 100).toFixed(0)}%`}</td>
                     <td className="whitespace-nowrap py-2 text-xs text-slate-500">{shortTime(w.reviewedAt)}</td>
                   </tr>
                 ))}

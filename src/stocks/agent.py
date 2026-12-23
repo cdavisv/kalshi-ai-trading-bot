@@ -21,6 +21,9 @@ positions:
               real 5-minute data showed no edge after costs, so it starts in
               the zero-capital *shadow* book and only earns real capital if
               its own track record proves otherwise.
+``congress``  Copies fresh stock purchases disclosed by followed members of
+              Congress (see ``congress.py``). Disclosures lag the trade by
+              days to weeks, so this also starts in the shadow book.
 
 The ``Allocator`` re-weights sleeves from their realized results and promotes
 or demotes shadow sleeves; that is how the agent "keeps improving" without
@@ -35,6 +38,8 @@ import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence
 
+from src.ml import stock_model
+from src.stocks import congress as cg
 from src.stocks import indicators as ind
 from src.stocks.broker import MAIN, SHADOW, OrderRejected, PaperBroker, Position
 from src.stocks.data import Bar, MarketData, Quote, is_market_open, session_bounds, to_ny
@@ -61,7 +66,7 @@ class StockConfig:
     starting_cash: float = 100_000.0
     tick_seconds: float = 60.0
     # Target share of equity per sleeve before the allocator's adjustments.
-    sleeve_weights: Dict[str, float] = field(default_factory=lambda: {"momentum": 0.15, "pullback": 0.20, "scalper": 0.05})
+    sleeve_weights: Dict[str, float] = field(default_factory=lambda: {"momentum": 0.15, "pullback": 0.20, "scalper": 0.05, "congress": 0.05})
     # Core: residual capital rides the benchmark ETF while the market trends up.
     core_enabled: bool = True
     core_symbol: str = BENCHMARK
@@ -69,7 +74,7 @@ class StockConfig:
     core_rebalance_band: float = 0.03
     # Share of the core kept when the market is below its 200-day average.
     core_risk_off_scale: float = 1.0
-    shadow_sleeves: List[str] = field(default_factory=lambda: ["scalper"])
+    shadow_sleeves: List[str] = field(default_factory=lambda: ["scalper", "congress"])
     max_position_pct: float = 0.12
     cash_buffer_pct: float = 0.005
     min_order_notional: float = 50.0
@@ -97,6 +102,13 @@ class StockConfig:
     sc_range_bars: int = 6  # 5m bars => 30 minute opening range
     sc_min_relvol: float = 1.5
     sc_max_positions: int = 3
+    # congress sleeve (copies followed politicians' disclosed buys)
+    cg_enabled: bool = True
+    cg_min_value: float = 15_000.0   # ignore the smallest disclosure bracket
+    cg_max_age_days: float = 7.0     # only act on disclosures this fresh
+    cg_max_positions: int = 8
+    cg_hold_days: float = 90.0
+    cg_stop_pct: float = 0.15
     # allocator
     alloc_window_trades: int = 40
     alloc_min_trades: int = 10
@@ -204,9 +216,10 @@ class Allocator:
 
 
 class StockAgent:
-    def __init__(self, cfg: StockConfig, data: MarketData, broker: PaperBroker, *, news_feed=None, mode: str = "paper"):
+    def __init__(self, cfg: StockConfig, data: MarketData, broker: PaperBroker, *, news_feed=None, congress_feed=None, mode: str = "paper"):
         self.cfg, self.data, self.broker = cfg, data, broker
         self.news_feed = news_feed
+        self.congress_feed = congress_feed
         self.mode = mode
         self.allocator = Allocator(cfg, broker)
         self.quotes: Dict[str, Quote] = {}
@@ -238,6 +251,18 @@ class StockAgent:
             if px and bars and to_ny(bars[-1].ts).date().isoformat() < self.day:
                 closes.append(px)
         return closes
+
+    def ml_score(self, symbol: str) -> Optional[float]:
+        """ML model's chance that ``symbol`` beats the benchmark over the next two weeks (advisory)."""
+        if symbol == BENCHMARK:
+            return None
+        model = stock_model.get_model()
+        if model is None:
+            return None
+        bench = {b.ts: b.close for b in self.daily(BENCHMARK)}
+        pairs = [(b.close, bench[b.ts]) for b in self.daily(symbol) if b.ts in bench]
+        score = model.predict([p[0] for p in pairs], [p[1] for p in pairs])
+        return None if score is None else round(score, 4)
 
     def news_score(self, symbol: str) -> float:
         return symbol_sentiment(self.broker, symbol, self.now)
@@ -285,7 +310,8 @@ class StockAgent:
             return None
         tag = " [trial]" if book == SHADOW else ""
         self.log(sleeve, "buy", f"Bought {pos.qty:g} {symbol} @ ${quote.price:,.2f}{tag} - {reason}", symbol,
-                 {"notional": round(notional, 2), "price": quote.price, "stop": stop_price, "book": book})
+                 {"notional": round(notional, 2), "price": quote.price, "stop": stop_price, "book": book,
+                  "reason": reason, "ml_score": self.ml_score(symbol), "news": round(self.news_score(symbol), 3)})
         return pos
 
     def _raise_cash_from_core(self, needed: float) -> None:
@@ -318,8 +344,20 @@ class StockAgent:
         return pnl
 
     # ------------------------------------------------------------------ tick
+    def _extra_symbols(self) -> List[str]:
+        """Symbols outside the universe that still need a price: anything held,
+        plus stocks a followed politician just disclosed buying."""
+        extra = {p.symbol for book in (MAIN, SHADOW) for p in self.broker.positions(book)}
+        if self.cfg.cg_enabled:
+            followed = cg.followed_from_status(self.broker)
+            since = self.now - self.cfg.cg_max_age_days * 86400
+            for row in cg.fresh_followed_buys(self.broker.conn, followed, since_ts=since, min_value=self.cfg.cg_min_value)[:20]:
+                extra.add(row["symbol"])
+        known = set(self.cfg.universe)
+        return sorted(s for s in extra if s not in known)
+
     async def _refresh_quotes(self) -> None:
-        quotes = await self.data.get_quotes(self.cfg.universe)
+        quotes = await self.data.get_quotes(list(self.cfg.universe) + self._extra_symbols())
         for sym, q in quotes.items():
             if q.price > 0:
                 prior = self.quotes.get(sym)
@@ -415,6 +453,7 @@ class StockAgent:
             signals = {
                 "momentum": ind.momentum(self.closes(sym), cfg.mom_lookback, cfg.mom_skip), "momentum_rank": rank.get(sym),
                 "rsi2": rsi2, "above_trend": above, "news": news, "verdict": verdict, "reviewed_ts": self.now,
+                "ml_score": self.ml_score(sym),
             }
             bars = self.daily(sym)
             prev_close = q.prev_close
@@ -423,6 +462,7 @@ class StockAgent:
                 prev_close = last.close if to_ny(last.ts).date().isoformat() < self.day else (bars[-2].close if len(bars) > 1 else prev_close)
             self.broker.upsert_quote(sym, q.price, q.ts, prev_close, q.name, signals)
         self.broker.set_state("last_review", {"ts": self.now, "symbols": len(cfg.universe)}, self.now)
+        self.broker.set_state("ml_model", stock_model.describe(stock_model.get_model()), self.now)
 
     async def tick(self) -> Dict[str, Any]:
         """Run one decision cycle. Safe to call at any time; idles when closed."""
@@ -451,11 +491,16 @@ class StockAgent:
                     self.log(sleeve.__name__, "error", f"{type(exc).__name__}: {exc}")
             if self.mode == "paper":
                 self._publish_watchlist()
-            self.broker.record_equity(self.now)
+            self.broker.record_equity(self.now, benchmark=BENCHMARK, benchmark_price=self.price(BENCHMARK))
             status = "halted" if self.entries_halted else "trading"
         if self.news_feed is not None and (open_now or self.tick_count % 10 == 1):
             held = [p.symbol for p in self.broker.positions(MAIN)]
             await self.news_feed.refresh(self.cfg.universe, priority=held)
+        if self.congress_feed is not None:
+            try:  # disclosures are published around the clock; the feed rate-limits itself
+                await self.congress_feed.refresh(self.now, self.data)
+            except Exception as exc:
+                self.log("congress", "error", f"{type(exc).__name__}: {exc}")
         heartbeat = {
             "ts": self.now, "status": status, "mode": self.mode, "tick": self.tick_count,
             "equity": self.equity(), "universe": len(self.cfg.universe),
@@ -696,4 +741,57 @@ async def scalper(agent: StockAgent) -> None:
     agent.broker.set_state("scalper", {"day": agent.day, "traded": sorted(traded)}, agent.now)
 
 
-SLEEVES = (momentum, pullback, scalper, core)
+async def congress(agent: StockAgent) -> None:
+    """Copy fresh purchases disclosed by followed members of Congress."""
+    cfg, name = agent.cfg, "congress"
+    if not cfg.cg_enabled or not (9 * 60 + 45 <= agent.minute <= 15 * 60 + 45):
+        return
+    slot = f"{agent.day}-{agent.minute // 15}"
+    state = agent.broker.get_state("congress_sleeve") or {}
+    if state.get("slot") == slot:
+        return
+    conn = agent.broker.conn
+    followed = cg.followed_from_status(agent.broker)
+    book = agent.allocator.book(name)
+
+    for pos in agent.broker.positions(book, name):
+        pid = pos.meta.get("politician_id")
+        sale = cg.followed_sale_since(conn, pid, pos.symbol, pos.opened_ts) if pid else None
+        days = (agent.now - pos.opened_ts) / 86400.0
+        if sale is not None:
+            agent.sell(pos, f"{sale['politician']} disclosed selling it (filed {sale['filed_date']})")
+        elif days >= cfg.cg_hold_days:
+            agent.sell(pos, f"time limit after {days:.0f} days")
+
+    handled = list(state.get("handled", []))
+    seen = set(handled)
+    slots = cfg.cg_max_positions - len(agent.broker.positions(book, name))
+    since = agent.now - cfg.cg_max_age_days * 86400
+    for row in cg.fresh_followed_buys(conn, followed, since_ts=since, min_value=cfg.cg_min_value):
+        if slots <= 0:
+            break
+        if row["tx_id"] in seen:
+            continue
+        sym = row["symbol"]
+        who = f"{row['politician']} disclosed buying {cg.describe_value(row['value'])} (traded {row['tx_date']}, filed {row['filed_date']})"
+        if agent.broker.position(sym, MAIN) or agent.broker.position(sym, book):
+            handled.append(row["tx_id"])
+            continue
+        if agent.news_score(sym) < cfg.news_veto_below:
+            agent.log(name, "skip", f"{who} of {sym}, but recent headlines are negative; passing", sym)
+            handled.append(row["tx_id"])
+            continue
+        px = agent.price(sym)
+        if px is None:
+            continue  # no quote yet: try again on the next pass
+        size = agent.budget(name) / cfg.cg_max_positions
+        meta = {"politician_id": row["politician_id"], "politician": row["politician"], "tx_id": row["tx_id"]}
+        if agent.buy(name, sym, size, who, stop_price=round(px * (1 - cfg.cg_stop_pct), 2), meta=meta):
+            slots -= 1
+            handled.append(row["tx_id"])
+        # A refused buy (stale quote, buys paused today) stays unhandled and is retried
+        # until the disclosure ages out of the cg_max_age_days window.
+    agent.broker.set_state("congress_sleeve", {"slot": slot, "handled": handled[-500:]}, agent.now)
+
+
+SLEEVES = (momentum, pullback, scalper, congress, core)

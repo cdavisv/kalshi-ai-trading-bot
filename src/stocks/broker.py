@@ -88,6 +88,11 @@ CREATE TABLE IF NOT EXISTS equity_curve (
     positions_value REAL NOT NULL,
     PRIMARY KEY (book, ts)
 );
+CREATE TABLE IF NOT EXISTS benchmark_curve (
+    ts REAL PRIMARY KEY,
+    symbol TEXT NOT NULL,
+    price REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS decisions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts REAL NOT NULL,
@@ -202,7 +207,7 @@ class PaperBroker(Broker):
 
     def reset(self, starting_cash: float) -> None:
         """Wipe all paper state and start a fresh account."""
-        for table in ("account", "positions", "fills", "closed_trades", "equity_curve", "decisions", "news", "quotes", "kv"):
+        for table in ("account", "positions", "fills", "closed_trades", "equity_curve", "benchmark_curve", "decisions", "news", "quotes", "kv"):
             self.conn.execute(f"DELETE FROM {table}")
         self.conn.commit()
         self._ensure_account(starting_cash)
@@ -368,7 +373,12 @@ class PaperBroker(Broker):
     def update_meta(self, position_id: int, meta: Dict[str, Any]) -> None:
         self.conn.execute("UPDATE positions SET meta_json=? WHERE id=?", (json.dumps(meta), position_id))
 
-    def record_equity(self, ts: float) -> float:
+    def record_equity(self, ts: float, *, benchmark: Optional[str] = None, benchmark_price: Optional[float] = None) -> float:
+        """Snapshot the account (and the benchmark's price, for an honest comparison)."""
+        if benchmark and benchmark_price and benchmark_price > 0:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO benchmark_curve(ts, symbol, price) VALUES (?,?,?)", (ts, benchmark, benchmark_price)
+            )
         cash, value = self.cash, self.positions_value(MAIN)
         self.conn.execute(
             "INSERT OR REPLACE INTO equity_curve(ts, book, equity, cash, positions_value) VALUES (?,?,?,?,?)",

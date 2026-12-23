@@ -173,7 +173,7 @@ export function MarketTable({
           </div>
         ) : null}
       </div>
-      <form action="/markets" className="overflow-x-auto rounded-[22px] border border-slate-100">
+      <form action="/markets" className="relative overflow-x-auto rounded-[22px] border border-slate-100">
         <input type="hidden" name="sortBy" value={normalizedFilters.sortBy} />
         <input type="hidden" name="sortDir" value={normalizedFilters.sortDir} />
         {normalizedFilters.search ? (

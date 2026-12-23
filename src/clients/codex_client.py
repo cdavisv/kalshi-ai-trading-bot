@@ -386,6 +386,43 @@ class CodexClient(TradingLoggerMixin):
         timeout: Optional[float] = None,
     ) -> Tuple[str, str, int]:
         """
+        Run the Codex CLI and return ``(stdout, stderr, returncode)``.
+
+        The model ids this project knows can fall out of the catalog a ChatGPT
+        plan serves. When the CLI rejects the requested model, the call is
+        repeated without ``--model`` so the CLI uses the model set in the
+        user's own Codex config, and that choice is remembered for the rest of
+        the process. ``CODEX_CLI_MODEL`` sets the model outright
+        (``default`` means "whatever the Codex CLI is configured to use").
+        """
+        cli_model = _cli_model_argument(model)
+        stdout, stderr, rc = await self._invoke_cli_once(
+            prompt=prompt, cli_model=cli_model, schema=schema, timeout=timeout
+        )
+        if rc != 0 and cli_model is not None and _is_model_unavailable(stdout, stderr):
+            _UNSUPPORTED_CLI_MODELS.add(cli_model)
+            self.logger.warning(
+                "Codex plan does not serve this model; using the Codex CLI's configured model instead",
+                model=cli_model,
+            )
+            stdout, stderr, rc = await self._invoke_cli_once(
+                prompt=prompt, cli_model=None, schema=schema, timeout=timeout
+            )
+        if rc != 0:
+            reported = _cli_error_message(stdout)
+            if reported:
+                stderr = f"{reported} {stderr}".strip()
+        return stdout, stderr, rc
+
+    async def _invoke_cli_once(
+        self,
+        *,
+        prompt: str,
+        cli_model: Optional[str],
+        schema: Optional[Dict[str, Any]] = None,
+        timeout: Optional[float] = None,
+    ) -> Tuple[str, str, int]:
+        """
         Run the Codex CLI once and return ``(stdout, stderr, returncode)``.
 
         Streams stdout to avoid deadlocks on large replies. Raises
@@ -394,16 +431,10 @@ class CodexClient(TradingLoggerMixin):
         if not self.cli_path:
             raise CodexUnavailableError("Codex CLI not found on PATH")
 
-        sdk_model = _sdk_codex_model(model)
-        argv = [
-            self.cli_path,
-            "exec",
-            "--model",
-            sdk_model,
-            "--json",
-            "--color",
-            "never",
-        ]
+        argv = [self.cli_path, "exec"]
+        if cli_model:
+            argv.extend(["--model", cli_model])
+        argv.extend(["--json", "--color", "never"])
         schema_path: Optional[str] = None
         if schema is not None:
             schema_payload = schema.get("schema", schema) if isinstance(schema, dict) else schema
@@ -1465,6 +1496,50 @@ def _canonical_codex_model(model: Optional[str]) -> str:
         if base in CODEX_MODEL_ALIASES:
             return CODEX_MODEL_ALIASES[base]
     return CODEX_FALLBACK_ORDER[0]
+
+
+# CLI model ids the signed-in plan refused during this process.
+_UNSUPPORTED_CLI_MODELS: set = set()
+
+
+def _cli_model_argument(model: str) -> Optional[str]:
+    """Model id to pass to ``codex exec --model``; ``None`` means omit the flag."""
+    override = os.getenv("CODEX_CLI_MODEL", "").strip()
+    if override:
+        return None if override.lower() == "default" else override
+    cli_model = _sdk_codex_model(model)
+    return None if cli_model in _UNSUPPORTED_CLI_MODELS else cli_model
+
+
+def _is_model_unavailable(stdout: str, stderr: str) -> bool:
+    text = f"{stdout}\n{stderr}"
+    return "model_not_found" in text or "model_not_in_accessible_catalog" in text or "is not supported when using Codex" in text
+
+
+def _cli_error_message(stdout: str) -> str:
+    """Last error the CLI reported on its JSON event stream (it leaves stderr empty)."""
+    message = ""
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "error" and event.get("message"):
+            message = str(event["message"])
+        elif event.get("type") == "turn.failed" and isinstance(event.get("error"), dict):
+            message = str(event["error"].get("message") or message)
+    if message.startswith("{"):
+        try:
+            inner = json.loads(message)
+            message = str(inner.get("error", {}).get("message") or message)
+        except (ValueError, AttributeError):
+            pass
+    return message[:300]
 
 
 def _sdk_codex_model(model: str) -> str:

@@ -147,6 +147,8 @@ const NO_STORE_PATH_PREFIXES = [
   "/api/quick-flip",
   "/api/stocks",
   "/api/follow",
+  "/api/politicians",
+  "/api/weather",
   "/api/portfolio",
   "/api/live-trade/decisions"
 ];
