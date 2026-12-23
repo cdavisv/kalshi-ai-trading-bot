@@ -810,6 +810,7 @@ export function getReviewsPayload() {
       setup: null as string | null
     })),
     lastRunAt: null as string | null,
+    auto: null as { enabled: boolean; intervalMinutes: number; limit: number } | null,
     counts: { verified: 0, flagged: 0, mixed: 0, partial: 0, pending: 0 },
     kinds: [] as Array<{ kind: string; label: string; model: string; reviewed: number; flagged: number }>,
     reviews: [] as Array<{
@@ -848,6 +849,7 @@ export function getReviewsPayload() {
       : empty.providers;
     const kindInfo = kv(db, "kinds") ?? {};
     const lastRun = kv(db, "last_run");
+    const autoState = kv(db, "auto");
     const verdictRows = all(db, "SELECT * FROM verdicts ORDER BY reviewer");
     const byRef = new Map<string, Row[]>();
     for (const row of verdictRows) {
@@ -903,6 +905,13 @@ export function getReviewsPayload() {
       generatedAt: new Date().toISOString(),
       providers,
       lastRunAt: iso(lastRun?.ts),
+      auto: autoState
+        ? {
+            enabled: Boolean(autoState.enabled),
+            intervalMinutes: Number(autoState.interval_minutes) || 30,
+            limit: Number(autoState.limit) || 5
+          }
+        : null,
       counts,
       kinds,
       reviews: reviews.slice(0, 60)

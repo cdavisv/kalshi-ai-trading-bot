@@ -102,6 +102,11 @@ export default async function ReviewsPage() {
             </div>
           ))}
         </div>
+        <p className="mt-4 text-sm leading-6 text-slate-600">
+          {data.auto?.enabled
+            ? `Automatic reviews are on: while the bot runs, up to ${data.auto.limit} new trades are reviewed every ${data.auto.intervalMinutes} minutes.`
+            : "Automatic reviews are off. Reviews run when you start them with  python cli.py review run , or set REVIEW_AUTO_ENABLED=true in .env to have the bot run them."}
+        </p>
       </Panel>
 
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">

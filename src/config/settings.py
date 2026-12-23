@@ -521,6 +521,15 @@ class WeatherConfig:
     scan_max_positions: int = field(
         default_factory=lambda: int(os.getenv("WEATHER_SCAN_MAX_POSITIONS", "5"))
     )
+    # Do not bet NO against the bucket the market thinks most likely, nor
+    # against any bucket the market gives at least this YES chance. The model
+    # lost 5 of 7 such fades in paper trading (2026-06 to 2026-12).
+    scan_block_fade_favorite: bool = field(
+        default_factory=lambda: _get_bool_env("WEATHER_SCAN_BLOCK_FADE_FAVORITE", True)
+    )
+    scan_max_fade_market_yes: float = field(
+        default_factory=lambda: float(os.getenv("WEATHER_SCAN_MAX_FADE_MARKET_YES", "0.25"))
+    )
     # Execute scan candidates as paper positions when enabled. Live
     # execution additionally requires LIVE_TRADING_ENABLED and
     # WEATHER_SCAN_LIVE so real-money weather trading stays double opt-in.

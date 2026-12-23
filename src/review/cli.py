@@ -19,6 +19,7 @@ from dotenv import load_dotenv
 
 from src.review.chatgpt_reviewer import ChatGPTReviewer
 from src.review.claude_reviewer import ClaudeReviewer
+from src.review.job import auto_review_state
 from src.review.panel import ReviewPanel, provider_status
 from src.review.schema import KINDS, consensus
 from src.review.sources import collect
@@ -64,6 +65,7 @@ async def _run(args: argparse.Namespace) -> int:
     subjects = collect(_stock_db(), _kalshi_db(), limit=args.scan)
     store = ReviewStore(args.db)
     try:
+        store.set_state("auto", auto_review_state())
         print("Reviewers:")
         _print_providers(reviewers)
         if args.dry_run:
@@ -100,7 +102,10 @@ def _status(args: argparse.Namespace) -> int:
     try:
         store.set_state("providers", provider_status(reviewers))
         store.set_state("kinds", KINDS)
+        store.set_state("auto", auto_review_state())
+        auto = auto_review_state()
         print(f"Agent review panel ({store.path})")
+        print("  Automatic reviews: " + (f"on, every {auto['interval_minutes']} min, up to {auto['limit']} trades" if auto["enabled"] else "off (set REVIEW_AUTO_ENABLED=true)"))
         _print_providers(reviewers)
         rows = store.recent(args.limit)
         if not rows:

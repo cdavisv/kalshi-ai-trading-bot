@@ -38,6 +38,15 @@ def auto_review_limit() -> int:
     return _int_env("REVIEW_AUTO_LIMIT", 5, 1)
 
 
+def auto_review_state() -> Dict[str, Any]:
+    """What the dashboard shows about automatic reviews."""
+    return {
+        "enabled": auto_review_enabled(),
+        "interval_minutes": auto_review_interval_seconds() // 60,
+        "limit": auto_review_limit(),
+    }
+
+
 async def run_review_cycle(
     *,
     reviewers: Optional[Sequence[Any]] = None,
@@ -53,6 +62,7 @@ async def run_review_cycle(
     reviewers = list(reviewers) if reviewers is not None else [ClaudeReviewer(), ChatGPTReviewer()]
     store = store if store is not None else ReviewStore(None)
     try:
+        store.set_state("auto", auto_review_state())
         subjects = collect(
             stock_db or os.environ.get("STOCKS_DB_PATH", "stock_trading.db"),
             kalshi_db or os.environ.get("DB_PATH", "trading_system.db"),

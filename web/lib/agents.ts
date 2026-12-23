@@ -336,6 +336,7 @@ export type ReviewsPayload = {
   generatedAt: string;
   providers: Array<{ reviewer: string; label: string; model: string; configured: boolean; setup: string | null }>;
   lastRunAt: string | null;
+  auto: { enabled: boolean; intervalMinutes: number; limit: number } | null;
   counts: { verified: number; flagged: number; mixed: number; partial: number; pending: number };
   kinds: Array<{ kind: string; label: string; model: string; reviewed: number; flagged: number }>;
   reviews: Array<{
